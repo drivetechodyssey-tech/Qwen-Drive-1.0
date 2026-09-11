@@ -679,8 +679,9 @@ def make_handler(state: State, server_ref: dict):
                 v = data.get("variant")
                 if v in state.model_paths and Path(state.model_paths[v]).exists():
                     with state.lock:
+                        changed = state.model_path != state.model_paths[v]
                         state.model_variant, state.model_path = v, state.model_paths[v]
-                        if state.running:
+                        if state.running and changed:       # 같은 모델을 다시 누르면 스레드가 재로드하지 않아 'loading' 이 안 풀린다
                             state.model_status = "loading"
                     save_settings(model_variant=v)
                     return self._json({"ok": True, "variant": v})
