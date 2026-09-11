@@ -1,0 +1,742 @@
+"""DTO Driver — 카메라(아이폰 연속성 카메라·맥북·동영상·화면)를 보며 3D 탑뷰와 한두 문장 답을 띄우는 웹앱.
+
+    .venv-mlx/bin/python dto-driver/app.py                          # 카메라 자동: 아이폰이 보이면 아이폰, 아니면 맥북
+    .venv-mlx/bin/python dto-driver/app.py --source camera:1        # 번호로 지정 (목록은 화면 상단 드롭다운 또는 --list-cameras)
+    .venv-mlx/bin/python dto-driver/app.py --source file:/path/clip.mov --start 700
+    .venv-mlx/bin/python dto-driver/app.py --source screen:0
+
+브라우저에서 http://127.0.0.1:8790. 화면에서 카메라를 바꾸고, "앱 종료" 로 카메라·모델·작업자를 전부 내린다.
+답변은 mlx-vlm(Qwen-Drive VLM), 3D 탑뷰는 .venv 의 bev_worker.py(PyTorch 인식 헤드) 가 만든다.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from contextlib import nullcontext
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.request
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import cv2
+
+HERE = Path(__file__).resolve().parent
+QUESTIONS = {
+    "en": "In one or two short sentences: what is the traffic situation ahead, and what is the safest action right now?",
+    "ko": "In one or two short sentences: what is the traffic situation ahead, and what is the safest action right now? Answer in Korean.",
+}
+
+
+# ----------------------------------------------------------------------------- 카메라 목록
+CALIB_PATH = HERE / "calib.json"      # 카메라 이름별 보정값(렌즈·화각·높이·기울기) — 다음 실행에 자동 적용된다
+# 렌즈 프리셋: 16:9 영상의 수평 화각(도). 아이폰은 35 mm 환산 초점거리에서 계산(4:3 센서 대각 기준, 영상은 가로를 그대로 쓴다).
+# 연속성 카메라의 0.5×/1× 는 맥 메뉴막대의 카메라 메뉴에서 고르는 것이라 앱은 "어느 렌즈인지" 만 알려받는다. 값은 근사 — 「카메라」 뷰로 맞춘다.
+LENS_PRESETS = [
+    ("iphone-0.5x", "아이폰 0.5× 초광각", 106),
+    ("iphone-1x", "아이폰 1× 메인", 72),
+    ("iphone-28", "아이폰 28 mm", 63),
+    ("iphone-35", "아이폰 35 mm", 53),
+    ("iphone-2x", "아이폰 2×", 40),
+    ("iphone-5x", "아이폰 5× 망원", 16),
+    ("macbook", "맥북", 65),
+    ("custom", "직접 입력", None),
+]
+LENS_FOV = {k: f for k, _, f in LENS_PRESETS if f}
+
+
+def load_calib() -> dict:
+    try:
+        return json.loads(CALIB_PATH.read_text())
+    except Exception:  # noqa: BLE001 — 없거나 깨졌으면 빈 것으로
+        return {}
+
+
+def save_calib(name: str, entry: dict) -> None:
+    d = load_calib()
+    d[name] = entry
+    CALIB_PATH.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+
+
+def default_lens(source_name: str) -> str:
+    return "iphone-1x" if "iphone" in source_name.lower() else "macbook"
+
+
+def apply_camera_calib(state: "State", source) -> None:
+    """카메라를 열거나 바꿀 때: 이 카메라 이름으로 저장된 보정값이 있으면 그걸, 없으면 장치 종류별 렌즈 기본값을 화각에 넣는다.
+    파일·화면 입력은 건드리지 않는다(사용자가 준 값 유지)."""
+    if getattr(source, "kind", "") != "camera":
+        return
+    saved = load_calib().get(source.name)
+    with state.lock:
+        if saved:
+            state.bev.update({k: saved[k] for k in ("lens", "fov", "height", "pitch") if k in saved})
+            state.bev["calib_from"] = "saved"
+        else:
+            lens = default_lens(source.name)
+            state.bev.update(lens=lens, fov=LENS_FOV[lens], pitch=0.0)   # 기울기는 거치대마다 다르니 0 부터; 높이는 유지
+            state.bev["calib_from"] = "default"
+
+
+def list_cameras() -> list[dict]:
+    """macOS(avfoundation) 비디오 장치 목록. OpenCV 의 카메라 번호와 같은 순서다."""
+    try:
+        out = subprocess.run(["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                             capture_output=True, text=True, timeout=10).stderr
+    except Exception:  # noqa: BLE001 — ffmpeg 가 없으면 빈 목록
+        return []
+    video = out.split("audio devices")[0]
+    cams = []
+    cv_index = 0
+    for m in re.finditer(r"\] \[(\d+)\] (.+)$", video, re.M):
+        name = m.group(2).strip()
+        low = name.lower()
+        if low.startswith("capture screen"):
+            cams.append({"index": int(m.group(1)), "name": name, "kind": "screen"})
+        elif "desk view" in low:
+            continue   # 가상 카메라 — OpenCV 가 열지 못한다 (목록에서 뺀다)
+        else:
+            # OpenCV 의 카메라 번호는 ffmpeg 목록에서 Desk View·화면을 뺀 순서다
+            cams.append({"index": cv_index, "name": name, "kind": "camera", "ffmpeg_index": int(m.group(1))})
+            cv_index += 1
+    return cams
+
+
+def resolve_source(spec: str) -> tuple[str, str]:
+    """'camera:auto' 를 실제 번호로. 아이폰(연속성 카메라)이 있으면 그것, 아니면 0번. (spec, 이름) 을 돌려준다."""
+    kind, _, arg = spec.partition(":")
+    cams = list_cameras() if kind == "camera" else []
+    if kind == "camera" and arg == "auto":
+        iphone = [c for c in cams if c["kind"] == "camera" and "iphone" in c["name"].lower()]
+        pick = iphone[0] if iphone else next((c for c in cams if c["kind"] == "camera"), {"index": 0, "name": "camera 0"})
+        return f"camera:{pick['index']}", pick["name"]
+    if kind == "camera":
+        name = next((c["name"] for c in cams if str(c["index"]) == arg), f"camera {arg}")
+        return spec, name
+    return spec, spec
+
+
+# ----------------------------------------------------------------------------- 입력원
+class Source:
+    """카메라·동영상·화면 중 하나에서 프레임을 계속 읽어 '가장 최근 프레임' 하나만 들고 있는다."""
+
+    def __init__(self, spec: str, start: float = 0.0, width: int = 1280, cap=None, name: str = ""):
+        self.spec = spec
+        self.name = name or spec
+        self.kind, _, self.arg = spec.partition(":")
+        self.start = start
+        self.width = width
+        self.cap = cap             # 카메라는 호출한 쪽이 메인 스레드에서 미리 열어 줄 수 있다 (권한 창은 메인 스레드에서만 뜬다)
+        self.frame = None          # BGR ndarray
+        self.frame_id = 0
+        self.frame_time = 0.0
+        self.fps_measured = 0.0
+        self.error = ""
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _publish(self, frame):
+        h, w = frame.shape[:2]
+        if w > self.width:
+            frame = cv2.resize(frame, (self.width, int(h * self.width / w)), interpolation=cv2.INTER_AREA)
+        with self.lock:
+            self.frame = frame
+            self.frame_id += 1
+            self.frame_time = time.time()
+
+    def _run(self):
+        try:
+            if self.kind == "camera":
+                self._run_capture(self.cap or cv2.VideoCapture(int(self.arg), cv2.CAP_AVFOUNDATION), realtime=False)
+            elif self.kind == "file":
+                self._run_capture(cv2.VideoCapture(self.arg), realtime=True)
+            elif self.kind == "screen":
+                self._run_screen(self.arg)
+            else:
+                self.error = f"알 수 없는 입력원: {self.spec}"
+        except Exception as exc:  # noqa: BLE001 — 입력원 오류는 화면에 띄우는 게 목적
+            self.error = f"{type(exc).__name__}: {exc}"
+
+    def _run_capture(self, cap, realtime: bool):
+        if not cap.isOpened():
+            self.error = ("카메라를 열 수 없다 — 이 앱을 실행한 프로그램(터미널·Claude 등)에 macOS 카메라 권한이 있어야 한다: "
+                          "시스템 설정 → 개인정보 보호 및 보안 → 카메라. 아이폰이면 잠금 해제·근처에 있어야 한다"
+                          if self.kind == "camera" else f"파일을 열 수 없다: {self.arg}")
+            return
+        if self.kind == "camera":
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        if realtime and self.start > 0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, self.start * 1000)
+        n, t0 = 0, time.time()
+        wall0, pos0 = time.time(), cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 if realtime else 0
+        try:
+            while not self.stop.is_set():
+                ok, frame = cap.read()
+                if not ok:
+                    if realtime:  # 파일 끝 → 처음부터
+                        cap.set(cv2.CAP_PROP_POS_MSEC, self.start * 1000)
+                        wall0, pos0 = time.time(), self.start
+                        continue
+                    self.error = "프레임을 못 읽는다 (장치가 끊겼나? 아이폰이면 잠겼거나 멀어졌을 수 있다)"
+                    return
+                self._publish(frame)
+                n += 1
+                if time.time() - t0 >= 2:
+                    self.fps_measured, n, t0 = n / (time.time() - t0), 0, time.time()
+                if realtime:  # 동영상은 실제 시간 흐름대로 (라이브 흉내)
+                    ahead = (cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 - pos0) - (time.time() - wall0)
+                    if ahead > 0:
+                        time.sleep(min(ahead, 1 / fps))
+        finally:
+            cap.release()          # 카메라 표시등이 꺼지는 지점
+
+    def _run_screen(self, index: str):
+        # ffmpeg 가 화면을 MJPEG 스트림으로 뿜고, 우리는 JPEG 경계(FFD8…FFD9)로 잘라 읽는다
+        cmd = ["ffmpeg", "-v", "error", "-f", "avfoundation", "-framerate", "5", "-capture_cursor", "0",
+               "-i", f"{index}:", "-vf", f"scale={self.width}:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "-"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        buf = b""
+        n, t0 = 0, time.time()
+        import numpy as np
+        try:
+            while not self.stop.is_set():
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    self.error = "화면 캡처 실패 — 화면 기록 권한(시스템 설정 → 개인정보 보호 → 화면 기록)을 확인: " + proc.stderr.read().decode(errors="replace")[:200]
+                    return
+                buf += chunk
+                while True:
+                    s, e = buf.find(b"\xff\xd8"), buf.find(b"\xff\xd9")
+                    if s < 0 or e < 0 or e < s:
+                        break
+                    jpg, buf = buf[s:e + 2], buf[e + 2:]
+                    frame = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is not None:
+                        self._publish(frame)
+                        n += 1
+                if time.time() - t0 >= 2:
+                    self.fps_measured, n, t0 = n / (time.time() - t0), 0, time.time()
+        finally:
+            proc.terminate()
+
+    def latest(self):
+        with self.lock:
+            return self.frame, self.frame_id, self.frame_time
+
+
+def open_source(spec: str, start: float, width: int, main_thread: bool) -> Source:
+    """입력원을 만든다. 카메라는 메인 스레드에서 미리 열어 첫 실행 때 권한 창이 뜨게 한다."""
+    spec, name = resolve_source(spec)
+    cap = None
+    if spec.startswith("camera:") and main_thread:
+        print(f"카메라 여는 중: {name} — 권한 창이 뜨면 '허용'…", flush=True)
+        cap = cv2.VideoCapture(int(spec.split(":", 1)[1]), cv2.CAP_AVFOUNDATION)
+        print("카메라 열림" if cap.isOpened() else "카메라를 못 열었다 — 권한을 확인한 뒤 다시 실행", flush=True)
+    return Source(spec, start=start, width=width, cap=cap, name=name)
+
+
+# ----------------------------------------------------------------------------- 상태
+class State:
+    def __init__(self, args, source: Source):
+        self.lock = threading.Lock()
+        self.args = args
+        self.source = source
+        self.paused = False
+        self.quitting = False      # 완전 종료 (프로세스 끝)
+        self.running = True        # 정지/다시 시작 — False 면 카메라·모델·작업자를 내리고 웹 서버만 남는다
+        self.last_spec = source.spec
+        self.lang = args.lang
+        self.question = args.question or QUESTIONS[args.lang]
+        self.max_tokens = args.max_tokens
+        self.interval = args.interval
+        self.model_status = "loading"
+        self.answer = ""
+        self.answer_id = 0
+        self.analyzed_jpeg = b""
+        self.analyzed_frame_id = 0
+        self.latency = 0.0
+        self.gen_s = 0.0
+        self.prompt_tokens = 0
+        self.generation_tokens = 0
+        self.gen_tps = 0.0
+        self.history = []          # 최근 답 20개
+        self.cycles = 0
+        self.error = ""
+        self.run_dir = HERE / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.log = open(self.run_dir / "answers.jsonl", "a")
+        # 3D 맵(BEV) — 별도 작업자 프로세스가 만든 탑뷰 PNG 와 요약
+        self.bev = {"enabled": args.bev, "status": "off" if not args.bev else "starting", "id": 0, "frame_id": 0,
+                    "latency": 0.0, "boxes": 0, "objects": {}, "occ_cells": 0, "error": "",
+                    "view": "bev", "occ": True, "has_occ": False, "occ_img": False,   # view: 화면이 보는 그림, occ: 점유 계산 켬
+                    "fov": args.camera_fov, "height": args.camera_height, "forward": args.camera_forward, "thr": args.bev_thr,
+                    "pitch": args.camera_pitch, "lens": "custom", "calib_from": ""}   # lens: 프리셋 id, calib_from: saved|default|""
+        self.bev_png = b""
+        self.occ_png = b""         # 3D 점유(복셀) 그림 — 화면이 3D 점유 뷰일 때만 온다
+        self.map_png = b""         # 지도 분할 그림 — 같은 프레임
+        self.cam_jpg = b""         # 상자를 얹은 카메라 프레임 — 같은 프레임
+        self.bev_proc = None
+        # GPU 순번 — 답변(mlx-vlm)과 탑뷰(PyTorch)가 같은 GPU 를 동시에 쓰면 둘 다 느려진다(탑뷰 지연 6~7초).
+        # alternate 면 한 번에 하나만: 각자 혼자일 때 시간으로 끝나고, 프레임은 순번을 얻은 뒤 잡아 지연에 대기가 안 섞인다.
+        self.gpu = TurnLock() if args.gpu_share == "alternate" else nullcontext()
+
+    def snapshot(self):
+        source = self.source
+        _, live_id, live_time = source.latest()
+        with self.lock:
+            return {
+                "model_status": self.model_status, "paused": self.paused, "quitting": self.quitting, "running": self.running,
+                "lang": self.lang, "question": self.question,
+                "max_tokens": self.max_tokens, "interval": self.interval, "answer": self.answer, "answer_id": self.answer_id,
+                "analyzed_frame_id": self.analyzed_frame_id, "latency": round(self.latency, 2), "gen_s": round(self.gen_s, 2),
+                "prompt_tokens": self.prompt_tokens, "generation_tokens": self.generation_tokens, "gen_tps": round(self.gen_tps, 1),
+                "history": self.history[-20:], "cycles": self.cycles, "error": self.error or source.error,
+                "source": source.spec, "source_name": source.name, "live_frame_id": live_id, "live_fps": round(source.fps_measured, 1),
+                "live_age": round(time.time() - live_time, 1) if live_time else None, "run_dir": str(self.run_dir),
+                "bev": dict(self.bev), "lens_presets": LENS_PRESETS,
+            }
+
+    def switch_source(self, spec: str) -> str:
+        """카메라를 바꾼다 (HTTP 스레드에서 호출). 첫 카메라 권한은 시작 때 메인 스레드에서 이미 받았다고 본다."""
+        old = self.source
+        new = open_source(spec, self.args.start, self.args.width, main_thread=False)
+        deadline = time.time() + 5   # 첫 프레임이나 오류가 올 때까지 잠깐 기다린다 (아이폰은 2~3초)
+        while time.time() < deadline and new.frame is None and not new.error:
+            time.sleep(0.1)
+        if new.error or new.frame is None:
+            new.stop.set()
+            raise RuntimeError(new.error or "5초 안에 프레임이 오지 않았다 — 이전 카메라를 유지")
+        self.source = new
+        self.last_spec = new.spec
+        old.stop.set()
+        apply_camera_calib(self, new)      # 이 카메라의 저장값 또는 렌즈 기본값을 화각에
+        return new.name
+
+
+# ----------------------------------------------------------------------------- 정지 / 다시 시작
+def stop_app(state: "State"):
+    """카메라·모델·탑뷰 작업자를 내린다. 웹 서버는 남아서 '다시 시작' 을 받는다."""
+    state.running = False
+    state.source.stop.set()
+    state.source.fps_measured = 0.0
+    proc = state.bev_proc
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+    with state.lock:
+        state.bev.update(status="stopped" if state.args.bev else "off", error="")
+
+
+def start_app(state: "State"):
+    """정지 상태에서 카메라·모델·작업자를 다시 올린다 (HTTP 스레드에서 호출)."""
+    if state.running:
+        return
+    state.running = True
+    with state.lock:
+        state.model_status = "loading"
+        state.error = ""
+        if state.args.bev:
+            state.bev.update(status="starting", error="")
+    state.source = open_source(state.last_spec, state.args.start, state.args.width, main_thread=False)
+    # 답변 스레드는 이미 살아 있다(모델만 다시 올린다). 탑뷰 작업자 연결 스레드만 새로 띄운다.
+    if state.args.bev:
+        threading.Thread(target=bev_loop, args=(state, state.args.bev_port), daemon=True).start()
+
+
+# ----------------------------------------------------------------------------- 추론 루프 (답변)
+def inference_loop(state: State, model_path: str):
+    """답변 스레드 — 프로세스가 사는 동안 하나만 돈다.
+
+    정지하면 모델만 내리고(GPU 메모리 반환) 스레드는 살려 둔다: MLX 는 자기를 썼던 스레드가
+    끝날 때 스레드 로컬 컴파일 캐시 소멸자에서 세그폴트가 난다(실측 2026-09-11, exit 139).
+    """
+    from mlx_vlm import apply_chat_template, generate, load
+    from mlx_vlm.utils import load_config
+    import mlx.core as mx
+
+    config = load_config(model_path)
+    model = processor = None
+    last = (None, -1)
+    while not state.quitting:
+        if not state.running:
+            if model is not None:
+                model = processor = None
+                mx.clear_cache()
+                with state.lock:
+                    state.model_status = "stopped"
+            time.sleep(0.2)
+            continue
+        if model is None:
+            t0 = time.time()
+            model, processor = load(model_path)
+            last = (None, -1)
+            with state.lock:
+                state.model_status = f"ready ({time.time() - t0:.1f}s)"
+        with state.lock:
+            paused, question, max_tokens, interval = state.paused, state.question, state.max_tokens, state.interval
+        source = state.source
+        if paused:
+            time.sleep(0.05)
+            continue
+        with state.gpu:                                   # GPU 순번 — 탑뷰 작업자와 번갈아 (--gpu-share)
+            frame, frame_id, frame_time = source.latest()
+            if frame is None or last == (source, frame_id):
+                frame = None
+            else:
+                last = (source, frame_id)
+                cycle_start = time.time()
+                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 88])
+                frame_path = state.run_dir / f"frame_{state.cycles + 1:06d}.jpg"   # 카메라를 바꿔도 번호가 이어진다
+                frame_path.write_bytes(jpeg.tobytes())
+                try:
+                    # enable_thinking=False: 템플릿이 빈 <think></think> 를 프롬프트에 넣어 모델이 생각 블록을 생성하지 않게 한다
+                    prompt = apply_chat_template(processor, config, question, num_images=1, enable_thinking=False)
+                    result = generate(model, processor, prompt, image=[str(frame_path)], max_tokens=max_tokens, temperature=0.0, verbose=False)
+                    text = re.sub(r"^\s*<think>.*?</think>\s*", "", result.text or "", flags=re.S).strip()
+                    err = ""
+                except Exception as exc:  # noqa: BLE001
+                    text, err = "", f"{type(exc).__name__}: {exc}"
+                    result = None
+                now = time.time()
+        if frame is None:
+            time.sleep(0.05)
+            continue
+        with state.lock:
+            state.answer = text
+            state.answer_id += 1
+            state.analyzed_jpeg = jpeg.tobytes()
+            state.analyzed_frame_id = frame_id
+            state.latency = now - frame_time
+            state.gen_s = now - cycle_start
+            state.error = err
+            state.cycles += 1
+            if result is not None:
+                state.prompt_tokens = int(result.prompt_tokens or 0)
+                state.generation_tokens = int(result.generation_tokens or 0)
+                state.gen_tps = float(result.generation_tps or 0)
+            entry = {"t": datetime.now().isoformat(timespec="seconds"), "frame": frame_path.name, "answer": text,
+                     "latency": round(state.latency, 2), "gen_s": round(state.gen_s, 2), "tokens": state.generation_tokens, "error": err}
+            state.history.append(entry)
+            state.history = state.history[-20:]
+            state.log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            state.log.flush()
+        rest = interval - (time.time() - cycle_start)   # 마지막 답 이후 최소 간격 (0 이면 쉬지 않고 다음 프레임)
+        if rest > 0:
+            time.sleep(rest)
+
+
+# ----------------------------------------------------------------------------- GPU 순번 잠금
+class TurnLock:
+    """먼저 기다린 쪽이 먼저 잡는 잠금(번호표). 파이썬 Lock 은 순서를 보장하지 않아 1.3초마다 다시 잡는 답변 루프가
+    4초짜리 탑뷰를 굶길 수 있다. with 문으로 쓴다."""
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._next = 0
+        self._serving = 0
+
+    def __enter__(self):
+        with self._cv:
+            mine = self._next
+            self._next += 1
+            while mine != self._serving:
+                self._cv.wait()
+
+    def __exit__(self, *exc):
+        with self._cv:
+            self._serving += 1
+            self._cv.notify_all()
+
+
+# ----------------------------------------------------------------------------- 3D 맵 (BEV) 작업자 연결
+def bev_loop(state: State, port: int):
+    """`.venv` 의 bev_worker.py 를 자식 프로세스로 띄우고, 새 프레임을 보내 탑뷰 PNG 를 받아온다."""
+    venv_python = HERE.parent / ".venv" / "bin" / "python"
+    if not venv_python.exists():
+        with state.lock:
+            state.bev.update(status="error", error=f"{venv_python} 가 없다 — 인식 헤드용 .venv 를 먼저 만든다 (README)")
+        return
+    proc = subprocess.Popen([str(venv_python), str(HERE / "bev_worker.py"), "--port", str(port)], cwd=HERE.parent,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    state.bev_proc = proc
+    base = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 180
+    while time.time() < deadline and not state.quitting and state.running:
+        try:
+            with urllib.request.urlopen(base + "/health", timeout=2) as r:
+                h = json.loads(r.read())
+            if h.get("status") == "ready":
+                break
+            if h.get("status") == "error":
+                with state.lock:
+                    state.bev.update(status="error", error=h.get("error", ""))
+                return
+        except Exception:  # noqa: BLE001 — 아직 안 떴다
+            pass
+        if proc.poll() is not None:
+            with state.lock:
+                state.bev.update(status="error", error="작업자 종료: " + (proc.stderr.read() or "")[-400:])
+            return
+        time.sleep(1)
+    else:
+        if state.running and not state.quitting:
+            with state.lock:
+                state.bev.update(status="error", error="작업자가 180초 안에 준비되지 않았다")
+        proc.terminate()
+        return
+    with state.lock:
+        state.bev["status"] = "ready"
+    last = (None, -1)
+    while proc.poll() is None and not state.quitting and state.running:
+        with state.lock:
+            enabled, fov, height, forward, thr = state.bev["enabled"], state.bev["fov"], state.bev["height"], state.bev["forward"], state.bev["thr"]
+            view, occ_on, pitch = state.bev["view"], state.bev["occ"], state.bev["pitch"]
+        source = state.source
+        if not enabled:
+            time.sleep(0.1)
+            continue
+        with state.gpu:                                       # GPU 순번 — 답변 루프와 번갈아
+            frame, frame_id, frame_time = source.latest()
+            if frame is None or last == (source, frame_id):
+                frame = None
+            else:
+                last = (source, frame_id)
+                _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                req = urllib.request.Request(f"{base}/infer?fov={fov}&height={height}&forward={forward}&pitch={pitch}&thr={thr}&view={view}&occ={1 if occ_on else 0}",
+                                             data=jpeg.tobytes(), headers={"Content-Type": "image/jpeg"}, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=120) as r:
+                        out = json.loads(r.read())
+                    err = out.get("error", "")
+                except Exception as exc:  # noqa: BLE001
+                    out, err = {}, f"{type(exc).__name__}: {exc}"
+        if frame is None:
+            time.sleep(0.1)
+            continue
+        with state.lock:
+            if not err and out.get("png_b64"):
+                state.bev_png = base64.b64decode(out["png_b64"])
+                state.occ_png = base64.b64decode(out["occ_png_b64"]) if out.get("occ_png_b64") else b""
+                state.map_png = base64.b64decode(out["map_png_b64"]) if out.get("map_png_b64") else b""
+                state.cam_jpg = base64.b64decode(out["cam_jpg_b64"]) if out.get("cam_jpg_b64") else b""
+                state.bev.update(id=state.bev["id"] + 1, frame_id=frame_id, latency=round(time.time() - frame_time, 2),
+                                 boxes=out.get("boxes", 0), objects=out.get("objects", {}), occ_cells=out.get("occ_cells"), error="",
+                                 has_occ=bool(out.get("has_occ")), occ_img=bool(state.occ_png))
+                # 탑뷰 기록: 그림 + 한 줄 요약 + 그때의 카메라 프레임 (나중에 "탑뷰 로그 봐봐" 가 가능하도록)
+                n = state.bev["id"]
+                (state.run_dir / f"bev_{n:06d}.png").write_bytes(state.bev_png)
+                if state.occ_png:
+                    (state.run_dir / f"occ_{n:06d}.png").write_bytes(state.occ_png)
+                if state.map_png:
+                    (state.run_dir / f"map_{n:06d}.png").write_bytes(state.map_png)
+                if state.cam_jpg:
+                    (state.run_dir / f"cam_{n:06d}.jpg").write_bytes(state.cam_jpg)
+                (state.run_dir / f"bev_{n:06d}.jpg").write_bytes(jpeg.tobytes())
+                with open(state.run_dir / "bev.jsonl", "a") as f:
+                    f.write(json.dumps({"t": datetime.now().isoformat(timespec="seconds"), "id": n, "source": source.name, "boxes": state.bev["boxes"],
+                                        "objects": state.bev["objects"], "occ_cells": state.bev["occ_cells"], "latency": state.bev["latency"]}, ensure_ascii=False) + "\n")
+            else:
+                state.bev["error"] = err
+    if proc.poll() is None:            # 정지로 빠져나온 경우: 작업자를 내린다
+        proc.terminate()
+    elif not state.quitting and state.running:
+        with state.lock:
+            state.bev.update(status="error", error="작업자 종료: " + (proc.stderr.read() or "")[-400:])
+    state.bev_proc = None
+
+
+# ----------------------------------------------------------------------------- 종료
+def shutdown(state: State, server: ThreadingHTTPServer):
+    """카메라·작업자·서버를 순서대로 내리고 프로세스를 끝낸다 (HTTP 응답을 보낸 뒤 다른 스레드에서)."""
+    state.quitting = True
+    state.source.stop.set()
+    proc = state.bev_proc
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    time.sleep(0.5)
+    server.shutdown()
+    print("DTO Driver 종료 — 카메라·모델·작업자를 내렸다", flush=True)
+    os._exit(0)
+
+
+# ----------------------------------------------------------------------------- 웹
+def make_handler(state: State, server_ref: dict):
+    ui_html = (HERE / "ui.html").read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):  # 콘솔 조용히
+            pass
+
+        def _send(self, code: int, body: bytes, ctype: str):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj):
+            self._send(200, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/":
+                self._send(200, ui_html, "text/html; charset=utf-8")
+            elif path == "/api/state":
+                self._json(state.snapshot())
+            elif path == "/api/cameras":
+                self._json({"cameras": list_cameras(), "current": state.source.spec})
+            elif path == "/frame.jpg":
+                which = "live" if "which=live" in self.path else "analyzed"
+                if which == "live":
+                    frame, _, _ = state.source.latest()
+                    body = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes() if frame is not None else b""
+                else:
+                    with state.lock:
+                        body = state.analyzed_jpeg
+                self._send(200 if body else 404, body, "image/jpeg")
+            elif path == "/bev.png":
+                with state.lock:
+                    body = state.bev_png
+                self._send(200 if body else 404, body, "image/png")
+            elif path == "/occ.png":
+                with state.lock:
+                    body = state.occ_png
+                self._send(200 if body else 404, body, "image/png")
+            elif path == "/map.png":
+                with state.lock:
+                    body = state.map_png
+                self._send(200 if body else 404, body, "image/png")
+            elif path == "/cam.jpg":
+                with state.lock:
+                    body = state.cam_jpg
+                self._send(200 if body else 404, body, "image/jpeg")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(length) or b"{}")
+            if self.path == "/api/quit":
+                self._json({"ok": True})
+                threading.Thread(target=shutdown, args=(state, server_ref["server"]), daemon=True).start()
+                return
+            if self.path == "/api/stop":
+                stop_app(state)
+                return self._json({"ok": True, "running": False})
+            if self.path == "/api/start":
+                try:
+                    start_app(state)
+                    self._json({"ok": True, "running": True, "name": state.source.name})
+                except Exception as exc:  # noqa: BLE001
+                    state.running = False
+                    self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            if self.path == "/api/source":
+                spec = str(data.get("source", "camera:auto"))
+                if not state.running:
+                    state.last_spec = resolve_source(spec)[0]   # 정지 중엔 다음 시작 때 쓸 카메라만 기억
+                    return self._json({"ok": True, "source": state.last_spec, "name": resolve_source(spec)[1]})
+                try:
+                    name = state.switch_source(spec)
+                    self._json({"ok": True, "source": state.source.spec, "name": name})
+                except Exception as exc:  # noqa: BLE001
+                    self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            with state.lock:
+                if self.path == "/api/question":
+                    if "lang" in data and data["lang"] in QUESTIONS:
+                        state.lang = data["lang"]
+                        state.question = QUESTIONS[state.lang]
+                    if data.get("question"):
+                        state.question = str(data["question"])[:500]
+                    if "max_tokens" in data:
+                        state.max_tokens = max(8, min(400, int(data["max_tokens"])))
+                    if "interval" in data:
+                        state.interval = max(0.0, min(60.0, float(data["interval"])))
+                elif self.path == "/api/pause":
+                    state.paused = bool(data.get("paused", not state.paused))
+                elif self.path == "/api/bev":
+                    if "enabled" in data:
+                        state.bev["enabled"] = bool(data["enabled"])
+                    if data.get("view") in ("bev", "occ", "map", "cam"):      # 화면이 보는 그림 → 작업자가 그만큼만 계산
+                        state.bev["view"] = data["view"]
+                    if "occ" in data:
+                        state.bev["occ"] = bool(data["occ"])
+                    for key in ("fov", "height", "forward", "thr", "pitch"):
+                        if key in data:
+                            state.bev[key] = float(data[key])
+                    if data.get("lens") in LENS_FOV or data.get("lens") == "custom":
+                        state.bev["lens"] = data["lens"]
+                    if any(k in data for k in ("fov", "height", "pitch", "lens")) and state.source.kind == "camera":
+                        # 보정값은 카메라 이름으로 저장 → 다음에 이 카메라를 열면 자동 적용
+                        save_calib(state.source.name, {k: state.bev[k] for k in ("lens", "fov", "height", "pitch")})
+                        state.bev["calib_from"] = "saved"
+            self._json({"ok": True})
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", default="camera:auto", help="camera:auto | camera:N | file:PATH | screen:N")
+    parser.add_argument("--list-cameras", action="store_true", help="카메라 목록만 찍고 끝")
+    parser.add_argument("--start", type=float, default=0.0, help="file: 시작 초")
+    parser.add_argument("--model", default=str(HERE.parent / "Qwen-Drive-VLM-hf"))
+    parser.add_argument("--port", type=int, default=8790)
+    parser.add_argument("--lang", default="ko", choices=list(QUESTIONS))
+    parser.add_argument("--question", default=None)
+    parser.add_argument("--max-tokens", type=int, default=80)
+    parser.add_argument("--interval", type=float, default=0.0, help="답 사이 최소 간격(초)")
+    parser.add_argument("--width", type=int, default=1280, help="프레임 폭 (모델 입력·화면)")
+    parser.add_argument("--no-bev", dest="bev", action="store_false", help="3D 맵(BEV) 작업자를 띄우지 않는다")
+    parser.add_argument("--bev-port", type=int, default=8791)
+    parser.add_argument("--camera-fov", type=float, default=69.0, help="카메라 수평 화각(도) — 아이폰 메인 ≈ 69, 맥북 ≈ 65")
+    parser.add_argument("--camera-height", type=float, default=1.3, help="카메라 높이(m) — 대시보드 거치 ≈ 1.2~1.4")
+    parser.add_argument("--camera-forward", type=float, default=1.7, help="자차 원점에서 카메라까지 앞으로(m)")
+    parser.add_argument("--camera-pitch", type=float, default=0.0, help="카메라 기울기(도, + 가 아래를 향함). 카메라 입력은 calib.json 저장값이 우선")
+    parser.add_argument("--bev-thr", type=float, default=0.25, help="검출 상자 점수 문턱")
+    parser.add_argument("--gpu-share", choices=("alternate", "parallel"), default="alternate",
+                        help="답변과 탑뷰의 GPU 사용: alternate=번갈아 하나씩(각자 혼자일 때 속도), parallel=동시에(둘 다 느려짐)")
+    args = parser.parse_args()
+
+    if args.list_cameras:
+        for c in list_cameras():
+            print(f"[{c['index']}] {c['name']}")
+        return
+
+    source = open_source(args.source, args.start, args.width, main_thread=True)
+    state = State(args, source)
+    apply_camera_calib(state, source)      # 카메라면 저장된 보정값 또는 렌즈 기본값(아이폰 메인 1× 72° / 맥북 65°)
+    threading.Thread(target=inference_loop, args=(state, args.model), daemon=True).start()
+    if args.bev:
+        threading.Thread(target=bev_loop, args=(state, args.bev_port), daemon=True).start()
+    server_ref: dict = {}
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, server_ref))
+    server_ref["server"] = server
+    print(f"DTO Driver — http://127.0.0.1:{args.port}  (입력 {source.name} [{source.spec}], 3D 맵 {'켜짐' if args.bev else '꺼짐'}, 기록 {state.run_dir})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        state.quitting = True
+        state.source.stop.set()
+        proc = state.bev_proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
+
+if __name__ == "__main__":
+    main()

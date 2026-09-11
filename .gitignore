@@ -1,0 +1,18 @@
+# 환경·가중치 (dto-driver/install.sh 가 만든다)
+.venv/
+.venv-mlx/
+Qwen-Drive-1.0-4B/
+Qwen-Drive-1.0-4B-VLM-mlx-*/
+
+# 실행 기록·개인 보정값 (카메라 이름이 들어간다)
+dto-driver/runs/
+dto-driver/logs/
+dto-driver/calib.json
+
+# 기타 산출물
+outputs/
+hf/
+__pycache__/
+*.egg-info/
+*.log
+.DS_Store

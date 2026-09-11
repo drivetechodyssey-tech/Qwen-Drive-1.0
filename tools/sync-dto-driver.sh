@@ -1,0 +1,49 @@
+#!/bin/bash
+# 개발본(~/Projects/qwen-drive, 브랜치 mac-mps)의 DTO Driver 를 이 배포판으로 가져온다.
+#
+#   bash tools/sync-dto-driver.sh            # 개발본 mac-mps 의 최신 커밋
+#   bash tools/sync-dto-driver.sh eb2b93c    # 특정 커밋
+#
+# 복사하는 것: dto-driver/ 의 app.py · bev_worker.py · ui.html · make_app.sh · 아이콘
+# 복사하지 않는 것 (배포판이 따로 가진 것): README.md · run.sh · install.sh
+#   · make_icon.py 는 개인 자산 경로(~/Projects/dto-recorder)를 읽어서 싣지 않는다 — 아이콘 파일은 싣는다
+# 복사한 뒤 배포판만의 손질을 다시 입힌다:
+#   - ui.html 머리글 아래 안전 고지 (id="safety-notice")
+#   - 코드·주석 속 ~/mlx-env/bin/python → .venv-mlx/bin/python
+# 개발본의 커밋만 가져온다 (git archive). 커밋은 이 스크립트가 하지 않는다 — git diff 를 보고 직접.
+# src/ 쪽 변경은 자동으로 가져오지 않고 목록만 보여준다 (원본 PR 브랜치 apple-silicon 과 갈라지므로).
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEV="${DTO_DEV_REPO:-$HOME/Projects/qwen-drive}"
+SHA="$(git -C "$DEV" rev-parse --short "${1:-mac-mps}")"
+LAST="$(cat "$ROOT/dto-driver/.synced-from" 2>/dev/null || echo 0f78295)"
+
+git -C "$DEV" archive "$SHA" dto-driver/app.py dto-driver/bev_worker.py dto-driver/ui.html dto-driver/make_app.sh \
+    dto-driver/icon-1024.png dto-driver/icon.icns | tar -x -C "$ROOT"
+
+/usr/bin/python3 - "$ROOT" <<'PY'
+import pathlib, sys
+d = pathlib.Path(sys.argv[1]) / "dto-driver"
+css = ("  .notice { padding:6px 18px; font-size:13px; font-weight:600; color:#3a2300; background:var(--warn); }\n")
+html = ('<div class="notice" id="safety-notice">연구·시연용입니다. 운전 판단에 쓰지 마세요 — '
+        '답과 3D 탑뷰는 틀릴 수 있고 몇 초 늦습니다. 운전 중에는 화면을 보지 마세요.</div>\n')
+ui = d / "ui.html"
+s = ui.read_text()
+if 'id="safety-notice"' not in s:
+    assert s.count("</style>") == 1 and s.count("</header>\n") == 1, "ui.html 구조가 바뀌었다 — 고지 넣을 자리를 손으로 확인"
+    s = s.replace("</style>", css + "</style>").replace("</header>\n", "</header>\n" + html)
+    ui.write_text(s)
+    print("ui.html: 안전 고지 넣음")
+for name in ("app.py", "bev_worker.py", "make_app.sh"):
+    p = d / name
+    t = p.read_text()
+    if "~/mlx-env/bin/python" in t:
+        p.write_text(t.replace("~/mlx-env/bin/python", ".venv-mlx/bin/python"))
+        print(f"{name}: 실행 경로를 .venv-mlx 로")
+PY
+
+echo "$SHA" > "$ROOT/dto-driver/.synced-from"
+echo "개발본 $SHA 에서 가져옴 (지난번 $LAST)"
+SRC_CHANGES="$(git -C "$DEV" log --format='  %h %s' "$LAST..$SHA" -- src ':(exclude)*.pyc' ':(exclude)*egg-info*')"
+[ -n "$SRC_CHANGES" ] && { echo "⚠ 개발본 src/ 에 새 커밋이 있다 — 손으로 반영할지 본다:"; echo "$SRC_CHANGES"; }
+git -C "$ROOT" status --short dto-driver
