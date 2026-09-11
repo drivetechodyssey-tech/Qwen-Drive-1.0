@@ -222,11 +222,18 @@ def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
 
 
 def multi_scale_deformable_attn_pytorch(value, value_spatial_shapes, sampling_locations, attention_weights):
-    """Pure-torch fallback for the multi-scale deformable attention CUDA kernel."""
+    """Pure-torch fallback for the multi-scale deformable attention CUDA kernel.
+
+    Like the kernel, the bilinear sampling and the weighted sum run in fp32 and only the
+    result is cast back: ``grid_sample`` also refuses a bf16 value with an fp32 grid.
+    """
+    out_dtype = value.dtype
+    value = value.float()
+    attention_weights = attention_weights.float()
     bs, _, num_heads, embed_dims = value.shape
     _, num_queries, num_heads, num_levels, num_points, _ = sampling_locations.shape
     value_list = value.split([int(H_ * W_) for H_, W_ in value_spatial_shapes], dim=1)
-    sampling_grids = 2 * sampling_locations - 1
+    sampling_grids = (2 * sampling_locations - 1).float()
     sampling_value_list = []
     for level, (H_, W_) in enumerate(value_spatial_shapes):
         value_l_ = value_list[level].flatten(2).transpose(1, 2).reshape(bs * num_heads, embed_dims, int(H_), int(W_))
@@ -239,4 +246,4 @@ def multi_scale_deformable_attn_pytorch(value, value_spatial_shapes, sampling_lo
     output = (
         torch.stack(sampling_value_list, dim=-2).flatten(-2) * attention_weights
     ).sum(-1).view(bs, num_heads * embed_dims, num_queries)
-    return output.transpose(1, 2).contiguous()
+    return output.transpose(1, 2).contiguous().to(out_dtype)

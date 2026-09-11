@@ -93,13 +93,13 @@ class FourierFeatureEncoder(nn.Module):
 
     def forward(self, waypoints: torch.Tensor) -> torch.Tensor:
         weight = self.net[0].weight
+        # logspace has no MPS kernel yet; 16 values, so build them on CPU and move over.
         freqs = torch.logspace(
             0,
             math.log10(self.max_frequency),
             steps=self.num_features,
-            device=weight.device,
             dtype=weight.dtype,
-        )
+        ).to(weight.device)
         angles = waypoints.float().unsqueeze(-1) * freqs * (2 * math.pi)
         features = torch.cat([angles.sin(), angles.cos()], dim=-1).flatten(-2)
         return self.net(features.to(waypoints.dtype))
