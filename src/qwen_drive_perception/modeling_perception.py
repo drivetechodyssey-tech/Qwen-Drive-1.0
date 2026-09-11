@@ -291,6 +291,6 @@ class QwenDrivePerception(PreTrainedModel):
             "boxes": det["boxes"],
             "scores": det["scores"],
             "labels": det["labels"],
-            "occ": occ[0].byte().cpu().numpy(),
+            "occ": occ[0].byte().cpu().numpy() if occ is not None else None,
             "map": seg[0].byte().cpu().numpy(),
         }

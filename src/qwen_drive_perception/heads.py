@@ -338,6 +338,8 @@ class BEVFormerHead(nn.Module):
 
     @torch.no_grad()
     def get_occ(self, preds_dicts, img_metas):
+        if preds_dicts.get("occ_pred") is None:      # transformer.skip_occ 로 건너뛴 경우
+            return None
         occ_score = preds_dicts["occ_pred"].softmax(-1)
         return occ_score.argmax(-1)
 

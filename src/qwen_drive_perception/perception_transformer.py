@@ -250,18 +250,23 @@ class PerceptionTransformer(nn.Module):
 
         # Occupancy: crop the ego volume to the dataset's occ range and fuse
         # the UVTR voxel features.
-        bev_feat = self._adapt_bev_for_occ(
-            bev_feat_ego, bev_h, bev_w, occ_pc_range=active_occ_pc_range, occ_voxel_size=active_occ_voxel_size
-        )
-        if uvtr_occ_feat is not None:
-            uvtr_occ_feat = self._adapt_volume_for_occ(
-                uvtr_occ_feat, bev_h, bev_w, occ_pc_range=active_occ_pc_range, occ_voxel_size=active_occ_voxel_size
+        # ``skip_occ`` (DTO Driver 의 빠른 경로): 점유 가지는 검출·지도와 독립이라 통째로 건너뛸 수 있다 —
+        # 잘라내기·복셀 융합·3D U-Net 정제기·점유 헤드. 그러면 occ_pred 는 None.
+        if getattr(self, "skip_occ", False):
+            occ_pred = None
+        else:
+            bev_feat = self._adapt_bev_for_occ(
+                bev_feat_ego, bev_h, bev_w, occ_pc_range=active_occ_pc_range, occ_voxel_size=active_occ_voxel_size
             )
-            bev_feat = self._fuse_uvtr_occ_feat(bev_feat, uvtr_occ_feat)
+            if uvtr_occ_feat is not None:
+                uvtr_occ_feat = self._adapt_volume_for_occ(
+                    uvtr_occ_feat, bev_h, bev_w, occ_pc_range=active_occ_pc_range, occ_voxel_size=active_occ_voxel_size
+                )
+                bev_feat = self._fuse_uvtr_occ_feat(bev_feat, uvtr_occ_feat)
 
-        # [B, occ_dim, Z, Y, X] -> [B, X, Y, Z, occ_dim], matching the GT voxel order.
-        occ_feat = self.occ_decoder(bev_feat).permute(0, 4, 3, 2, 1)
-        occ_pred = self.occ_pred_head(occ_feat)
+            # [B, occ_dim, Z, Y, X] -> [B, X, Y, Z, occ_dim], matching the GT voxel order.
+            occ_feat = self.occ_decoder(bev_feat).permute(0, 4, 3, 2, 1)
+            occ_pred = self.occ_pred_head(occ_feat)
 
         return (
             bev_embed_dec,
