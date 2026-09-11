@@ -33,8 +33,10 @@ uv pip install --python .venv-mlx/bin/python "mlx==0.31.2" "mlx-vlm==0.6.0" "tra
     opencv-python numpy pillow
 
 echo "[3/4] 원본 가중치 Qwen/Qwen-Drive-1.0-4B (VLM + perception, 플래너 제외)"
+# --exclude 는 패턴마다 따로 붙인다 (띄어 쓰면 뒤의 것들을 받을 파일 이름으로 읽는다)
 .venv/bin/hf download Qwen/Qwen-Drive-1.0-4B --local-dir Qwen-Drive-1.0-4B \
-    --exclude "planner-sft/*" "planner-rl/*" "assets/*" ".DS_Store" ".ms_upload_cache"
+    --exclude "planner-sft/*" --exclude "planner-rl/*" --exclude "assets/*" \
+    --exclude ".DS_Store" --exclude ".ms_upload_cache"
 
 echo "[4/4] MLX 질의응답 모델 $VLM_REPO"
 .venv/bin/hf download "$VLM_REPO" --local-dir "$VLM_DIR"
