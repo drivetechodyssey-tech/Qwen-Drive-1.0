@@ -1,6 +1,6 @@
 """DTO Driver BEV 작업자 — 전방 카메라 프레임 한 장으로 3D 검출·점유·지도를 만들어 탑뷰(BEV) PNG 로 돌려준다.
 
-`.venv`(PyTorch MPS + qwen_drive) 에서 돈다. 앱(mlx-env)은 HTTP 로 프레임을 보낸다.
+`.venv`(PyTorch MPS + qwen_drive) 에서 돈다. 앱(.venv-mlx)은 HTTP 로 프레임을 보낸다.
 
     .venv/bin/python dto-driver/bev_worker.py --port 8791
 

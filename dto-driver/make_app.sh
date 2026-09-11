@@ -3,7 +3,7 @@
 #
 # 앱은 폴더다: 실행 파일 하나(launcher, run.sh 를 부를 뿐) + 아이콘 + Info.plist.
 # 다른 DTO 앱과 다른 점 하나: NSCameraUsageDescription. 이게 없으면 macOS 는 카메라 권한 창을
-# 띄우지 않고 조용히 거부한다 (SwiftBar·터미널에서 python 을 바로 띄우면 안 켜지는 이유).
+# 띄우지 않고 조용히 거부한다 (터미널에서 python 을 바로 띄우면 안 켜지는 이유).
 # ad-hoc 서명을 해서 권한이 경로가 아니라 서명에 붙게 한다.
 #
 # 실행: bash dto-driver/make_app.sh   (아이콘은 make_icon.py 로 먼저)

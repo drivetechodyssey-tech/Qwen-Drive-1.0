@@ -6,10 +6,10 @@
 #
 # 복사하는 것: dto-driver/ 의 app.py · bev_worker.py · ui.html · make_app.sh · 아이콘
 # 복사하지 않는 것 (배포판이 따로 가진 것): README.md · run.sh · install.sh
-#   · make_icon.py 는 개인 자산 경로(~/Projects/dto-recorder)를 읽어서 싣지 않는다 — 아이콘 파일은 싣는다
+#   · make_icon.py 는 저장소 밖의 자산을 읽어서 싣지 않는다 — 만들어진 아이콘 파일은 싣는다
 # 복사한 뒤 배포판만의 손질을 다시 입힌다:
 #   - ui.html 머리글 아래 안전 고지 (id="safety-notice")
-#   - 코드·주석 속 ~/mlx-env/bin/python → .venv-mlx/bin/python
+#   - 코드·주석 속 개발 환경 이름(~/mlx-env 등) → 배포판 것(.venv-mlx)
 # 개발본의 커밋만 가져온다 (git archive). 커밋은 이 스크립트가 하지 않는다 — git diff 를 보고 직접.
 # src/ 쪽 변경은 자동으로 가져오지 않고 목록만 보여준다 (원본 PR 브랜치 apple-silicon 과 갈라지므로).
 set -euo pipefail
@@ -34,12 +34,16 @@ if 'id="safety-notice"' not in s:
     s = s.replace("</style>", css + "</style>").replace("</header>\n", "</header>\n" + html)
     ui.write_text(s)
     print("ui.html: 안전 고지 넣음")
+REPL = {"~/mlx-env/bin/python": ".venv-mlx/bin/python", "앱(mlx-env)": "앱(.venv-mlx)", "SwiftBar·터미널": "터미널"}
 for name in ("app.py", "bev_worker.py", "make_app.sh"):
     p = d / name
     t = p.read_text()
-    if "~/mlx-env/bin/python" in t:
-        p.write_text(t.replace("~/mlx-env/bin/python", ".venv-mlx/bin/python"))
-        print(f"{name}: 실행 경로를 .venv-mlx 로")
+    t2 = t
+    for a, b in REPL.items():
+        t2 = t2.replace(a, b)
+    if t2 != t:
+        p.write_text(t2)
+        print(f"{name}: 개발 환경 이름을 배포판 것으로")
 PY
 
 echo "$SHA" > "$ROOT/dto-driver/.synced-from"
