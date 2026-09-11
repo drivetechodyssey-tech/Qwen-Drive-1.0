@@ -596,8 +596,14 @@ def bev_loop(state: State, port: int):
 
 
 # ----------------------------------------------------------------------------- 종료
-def shutdown(state: State, server: ThreadingHTTPServer):
-    """카메라·작업자·서버를 순서대로 내리고 프로세스를 끝낸다 (HTTP 응답을 보낸 뒤 다른 스레드에서)."""
+def shutdown(state: State):
+    """카메라·작업자를 내리고 프로세스를 그 자리에서 끝낸다 (HTTP 응답을 보낸 뒤 다른 스레드에서).
+
+    `server.shutdown()` 은 부르지 않는다. 부르면 주 스레드의 `serve_forever` 가 돌아와 인터프리터 정리가 시작되는데,
+    이 스레드가 아직 stdout 잠금을 쥐고 있어 정리와 겹치면 종료할 때마다 파이썬 크래시 리포트가 떴다
+    (`Fatal Python error: _enter_buffered_busy ... at interpreter shutdown`, 2026-09-11 차 실측 로그).
+    `os._exit` 는 정리를 건너뛰고 프로세스를 끝내므로 소켓·스레드는 OS 가 거둔다 — MLX 스레드 소멸자 세그폴트도 같은 이유로 피한다.
+    """
     state.quitting = True
     state.source.stop.set()
     proc = state.bev_proc
@@ -608,7 +614,6 @@ def shutdown(state: State, server: ThreadingHTTPServer):
         except subprocess.TimeoutExpired:
             proc.kill()
     time.sleep(0.5)
-    server.shutdown()
     print("DTO Driver 종료 — 카메라·모델·작업자를 내렸다", flush=True)
     os._exit(0)
 
@@ -673,7 +678,7 @@ def make_handler(state: State, server_ref: dict):
             data = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/api/quit":
                 self._json({"ok": True})
-                threading.Thread(target=shutdown, args=(state, server_ref["server"]), daemon=True).start()
+                threading.Thread(target=shutdown, args=(state,), daemon=True).start()
                 return
             if self.path == "/api/model":
                 v = data.get("variant")
@@ -793,6 +798,7 @@ def main():
         proc = state.bev_proc
         if proc is not None and proc.poll() is None:
             proc.terminate()
+        os._exit(0)   # Ctrl+C 도 같은 이유로 정리를 건너뛴다 (데몬 스레드 + 인터프리터 정리 = 크래시 리포트)
 
 
 if __name__ == "__main__":
