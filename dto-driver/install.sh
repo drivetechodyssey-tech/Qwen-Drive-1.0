@@ -2,6 +2,7 @@
 # DTO Driver 설치 — Apple Silicon 맥 전용.
 #
 #   bash dto-driver/install.sh
+#   bash dto-driver/install.sh --no-download   # 가중치를 이미 받아 둔 경우 (아래 두 폴더를 직접 두거나 링크)
 #
 # 전부 이 저장소 폴더 안에 만든다 (홈 폴더의 다른 환경은 건드리지 않는다):
 #   .venv/                           PyTorch(MPS) + qwen_drive — 3D 탑뷰(인식 헤드)
@@ -15,6 +16,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 VLM_REPO="${DTO_DRIVER_VLM_REPO:-drivetechodyssey/Qwen-Drive-1.0-4B-VLM-mlx-8bit}"
 VLM_DIR="$ROOT/$(basename "$VLM_REPO")"
+NO_DOWNLOAD=0
+[ "${1:-}" = "--no-download" ] && NO_DOWNLOAD=1
 
 [ "$(uname -s)-$(uname -m)" = "Darwin-arm64" ] || { echo "Apple Silicon 맥에서만 돈다 (지금: $(uname -s)-$(uname -m))"; exit 1; }
 command -v uv >/dev/null || { echo "uv 가 없다 → brew install uv"; exit 1; }
@@ -32,14 +35,19 @@ echo "[2/4] 답변용 .venv-mlx (mlx-vlm)"
 uv pip install --python .venv-mlx/bin/python "mlx==0.31.2" "mlx-vlm==0.6.0" "transformers==5.9.0" \
     opencv-python numpy pillow
 
-echo "[3/4] 원본 가중치 Qwen/Qwen-Drive-1.0-4B (VLM + perception, 플래너 제외)"
-# --exclude 는 패턴마다 따로 붙인다 (띄어 쓰면 뒤의 것들을 받을 파일 이름으로 읽는다)
-.venv/bin/hf download Qwen/Qwen-Drive-1.0-4B --local-dir Qwen-Drive-1.0-4B \
-    --exclude "planner-sft/*" --exclude "planner-rl/*" --exclude "assets/*" \
-    --exclude ".DS_Store" --exclude ".ms_upload_cache"
+if [ "$NO_DOWNLOAD" = 1 ]; then
+  echo "[3/4·4/4] --no-download — 가중치는 받지 않는다. 이 두 폴더가 있어야 한다:"
+  echo "  $ROOT/Qwen-Drive-1.0-4B   $VLM_DIR"
+else
+  echo "[3/4] 원본 가중치 Qwen/Qwen-Drive-1.0-4B (VLM + perception, 플래너 제외)"
+  # --exclude 는 패턴마다 따로 붙인다 (띄어 쓰면 뒤의 것들을 받을 파일 이름으로 읽는다)
+  .venv/bin/hf download Qwen/Qwen-Drive-1.0-4B --local-dir Qwen-Drive-1.0-4B \
+      --exclude "planner-sft/*" --exclude "planner-rl/*" --exclude "assets/*" \
+      --exclude ".DS_Store" --exclude ".ms_upload_cache"
 
-echo "[4/4] MLX 질의응답 모델 $VLM_REPO"
-.venv/bin/hf download "$VLM_REPO" --local-dir "$VLM_DIR"
+  echo "[4/4] MLX 질의응답 모델 $VLM_REPO"
+  .venv/bin/hf download "$VLM_REPO" --local-dir "$VLM_DIR"
+fi
 
 echo
 echo "끝. 켜기: bash dto-driver/run.sh"
