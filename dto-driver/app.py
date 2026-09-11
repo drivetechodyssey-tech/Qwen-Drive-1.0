@@ -22,6 +22,16 @@ import time
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class QuietHTTPServer(ThreadingHTTPServer):
+    """브라우저가 연결을 끊어 생기는 BrokenPipe·ConnectionReset 은 정상 상황이라 트레이스백을 찍지 않는다."""
+
+    def handle_error(self, request, client_address):
+        import sys
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 from pathlib import Path
 
 import cv2
@@ -627,12 +637,15 @@ def make_handler(state: State, server_ref: dict):
             pass
 
         def _send(self, code: int, body: bytes, ctype: str):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass        # 브라우저가 폴링 요청을 끊은 것 — 로그에 트레이스백을 남길 일이 아니다
 
         def _json(self, obj):
             self._send(200, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
@@ -785,7 +798,7 @@ def main():
     if args.bev:
         threading.Thread(target=bev_loop, args=(state, args.bev_port), daemon=True).start()
     server_ref: dict = {}
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state, server_ref))
+    server = QuietHTTPServer(("127.0.0.1", args.port), make_handler(state, server_ref))
     server_ref["server"] = server
     print(f"DTO Driver — http://127.0.0.1:{args.port}  (입력 {source.name} [{source.spec}], 3D 맵 {'켜짐' if args.bev else '꺼짐'}, 기록 {state.run_dir})", flush=True)
     try:
