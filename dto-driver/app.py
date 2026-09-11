@@ -280,10 +280,9 @@ class State:
         saved = load_settings()
         self.lang = saved.get("lang", args.lang) if saved.get("lang") in QUESTIONS else args.lang
         self.question = args.question or QUESTIONS[self.lang]
-        # 답변 모델 정밀도: bf16(원본) ↔ 8bit ↔ 4bit (뒤 둘은 MLX 양자화, 정규화 가중치 복원본). 폴더가 없는 쪽은 화면에서 비활성.
-        # 4bit 는 제일 빠르지만 공개 전 평가에서 탈락한 판이다 — 없는 횡단보도를 지어내고 바로 앞 세단을 놓쳤다. 고를 수는 있게 두되 기본값은 아니다.
-        self.model_paths = {"bf16": str(args.model), "8bit": str(args.model_8bit), "4bit": str(args.model_4bit)}
-        avail = [k for k, v in self.model_paths.items() if Path(v).exists()]     # 있는 폴더만 후보 (순서: bf16 → 8bit → 4bit)
+        # 답변 모델 정밀도: bf16(원본) ↔ 8bit(MLX 양자화, 정규화 가중치 복원본). 폴더가 없는 쪽은 화면에서 비활성.
+        self.model_paths = {"bf16": str(args.model), "8bit": str(args.model_8bit)}
+        avail = [k for k, v in self.model_paths.items() if Path(v).exists()]     # 있는 폴더만 후보 (순서: bf16 → 8bit)
         want = saved.get("model_variant", "bf16")
         self.model_variant = want if want in avail else (avail[0] if avail else "bf16")
         self.model_path = self.model_paths[self.model_variant]
@@ -768,8 +767,6 @@ def main():
     parser.add_argument("--list-cameras", action="store_true", help="카메라 목록만 찍고 끝")
     parser.add_argument("--start", type=float, default=0.0, help="file: 시작 초")
     parser.add_argument("--model", default=str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-bf16"), help="답변 모델 bf16 (16비트)")
-    parser.add_argument("--model-4bit", default=str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-4bit"),
-                        help="답변 모델 4비트 — 제일 빠르지만 공개 전 평가에서 탈락한 판(없는 횡단보도를 지어냄)")
     parser.add_argument("--model-8bit", default=str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-8bit"),
                         help="답변 모델 8비트(MLX 양자화). 화면의 16/8비트 스위치로 실행 중에 바꾼다")
     parser.add_argument("--port", type=int, default=8790)
