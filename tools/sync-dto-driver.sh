@@ -41,6 +41,7 @@ REPL = {
     # 답변 모델 기본 경로: 개발 기계의 폴더 → install.sh 가 저장소 안에 받는 폴더
     'HERE.parent / "Qwen-Drive-VLM-hf"': 'HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-bf16"',
     'Path.home() / "Projects/qwen-drive-release/hf/Qwen-Drive-1.0-4B-VLM-mlx-8bit"': 'HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-8bit"',
+    'Path.home() / "Projects/qwen-drive-release/hf/Qwen-Drive-1.0-4B-VLM-mlx-4bit"': 'HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-4bit"',
 }
 for name in ("app.py", "bev_worker.py", "make_app.sh"):
     p = d / name
@@ -51,9 +52,10 @@ for name in ("app.py", "bev_worker.py", "make_app.sh"):
     if t2 != t:
         p.write_text(t2)
         print(f"{name}: 개발 환경 이름을 배포판 것으로")
+# 새 기본 경로가 생기면 치환 목록에 없어서 그대로 새어 나간다 → Path.home() 자체를 흔적으로 본다 (9/11 4비트 경로)
 for name in ("app.py", "bev_worker.py", "make_app.sh", "ui.html"):
     t = (d / name).read_text()
-    for bad in ("qwen-drive-release", "Qwen-Drive-VLM-hf", "/Users/", "mlx-env"):
+    for bad in ("qwen-drive-release", "Qwen-Drive-VLM-hf", "Path.home()", "/Users/", "mlx-env"):
         if bad in t:
             print(f"⚠ {name}: 개발 기계 흔적 '{bad}' 가 남았다 — 손으로 확인")
 PY
