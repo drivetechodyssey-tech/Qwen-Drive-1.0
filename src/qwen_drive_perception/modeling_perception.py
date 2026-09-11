@@ -254,6 +254,7 @@ class QwenDrivePerception(PreTrainedModel):
                 mm_token_type_ids=self._modality_ids(input_ids),
                 use_cache=False,
                 output_hidden_states=True,
+                logits_to_keep=1,   # 헤드는 은닉 상태만 읽는다 — 토큰마다 어휘(24.8만) 점수를 내는 lm_head 를 건너뛴다
             )
         finally:
             handle.remove()

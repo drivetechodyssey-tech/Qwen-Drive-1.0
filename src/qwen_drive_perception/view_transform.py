@@ -169,8 +169,52 @@ class Uni3DVoxelPoolDepth(nn.Module):
             lidar2img = img_meta["lidar2img"][None, ...]
             img_meta["lidar2img"] = self._format_lidar2img(lidar2img)
         voxel_coords, mask = self.coord_preparing(img_metas)
+        if getattr(self, "crop_frustum", False):
+            return self._forward_cropped(mlvl_feats, img_depth, voxel_coords, mask)
         voxel_space = self.feat_sampling(mlvl_feats, img_depth, voxel_coords, mask)
         return self.feat_encoding(voxel_space)
+
+    def _empty_response(self, shape, device, dtype):
+        """입력이 전부 0 인 볼륨이 3D 합성곱 층을 지난 결과. 편향·BatchNorm 때문에 0 이 아니지만 프레임과 무관해 한 번만 만든다."""
+        cache = self.__dict__.setdefault("_empty_cache", {})
+        key = (tuple(shape), device, dtype)
+        if key not in cache:
+            cache.clear()
+            volume = torch.zeros(shape, device=device, dtype=dtype)
+            for layer in self.conv_layer:
+                volume = layer(volume)
+            cache[key] = volume
+        return cache[key]
+
+    def _forward_cropped(self, mlvl_feats, img_depth, voxel_coords, mask):
+        """``crop_frustum`` 빠른 경로(DTO Driver) — 카메라가 볼륨 일부(전방 부채꼴)만 채울 때 3D 합성곱을 그 둘레에만 돌린다.
+
+        결과는 전체 볼륨 계산과 같다. 빈 칸의 합성곱 결과는 빈 볼륨 응답(``_empty_response``)과 같으므로 그 위에
+        유효 복셀 경계상자 둘레만 계산해 덮어쓴다. 여유 칸: 크롭 밖 입력은 진짜 0 이라 첫 층은 크롭 전체가 정확하고,
+        그 뒤 층마다 크롭 테두리가 한 칸씩 틀려진다 → L 층이면 경계상자 + (2L−1) 칸을 계산해 + L 칸을 쓴다.
+        경계상자 + L 칸 밖은 입력의 영향이 닿지 않아 빈 볼륨 응답 그대로다. 카메라 한 대(화각 65°)면 계산량이 약 1/3.
+        """
+        from .ops import voxel_pool_depth
+
+        X, Y, Z = self.voxel_shape
+        img_feats, depth = mlvl_feats[0], img_depth[0]
+        B, C = img_feats.shape[0], img_feats.shape[2]
+        num_layers = len(self.conv_layer)
+        out = self._empty_response((1, C, Z, Y, X), img_feats.device, img_feats.dtype).expand(B, -1, -1, -1, -1).clone()
+        valid = voxel_coords[mask]
+        if valid.shape[0] == 0:
+            return out
+        lo, hi = valid.amin(0).tolist(), (valid.amax(0) + 1).tolist()
+        margin = 2 * num_layers - 1
+        xa, xb = max(0, lo[1] - margin), min(X, hi[1] + margin)
+        ya, yb = max(0, lo[2] - margin), min(Y, hi[2] + margin)
+        shifted = voxel_coords - voxel_coords.new_tensor([0, xa, ya, 0])
+        crop = voxel_pool_depth(img_feats, depth, shifted, mask, B, xb - xa, yb - ya, Z).permute(0, 1, 5, 4, 3, 2)
+        crop = self.feat_encoding(crop)
+        ex0, ex1 = max(0, lo[1] - num_layers), min(X, hi[1] + num_layers)
+        ey0, ey1 = max(0, lo[2] - num_layers), min(Y, hi[2] + num_layers)
+        out[..., ey0:ey1, ex0:ex1] = crop[..., ey0 - ya : ey1 - ya, ex0 - xa : ex1 - xa]
+        return out
 
     @staticmethod
     def _stack_lidar2img(img_metas, ref_tensor):
