@@ -197,6 +197,50 @@ print(result.trajectories.shape)   # (6, 50, 3) -> (x, y, heading), 5 s at 10 Hz
 **[docs/cookbook.md](docs/cookbook.md)** has recipes for VQA, best-of-N planning, benchmark
 runs, multi-GPU evaluation, perception inference and visualization.
 
+## Running on Apple Silicon (MPS)
+
+All three modes also run on Apple-silicon Macs through PyTorch's MPS backend. Checked on an
+M5 Max (64 GB, macOS 26) with torch 2.13.0 and transformers 5.14.1 in bf16, on the bundled
+demo data.
+
+flash-attn, causal-conv1d and flash-linear-attention do not build on macOS, so install the
+package without them. Qwen3.5's linear attention then runs on the PyTorch implementation in
+transformers.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install "torch==2.13.0" torchvision "transformers>=5.14.0,<5.15.0" accelerate safetensors \
+    numpy pillow opencv-python matplotlib tqdm pyarrow
+pip install -e . --no-deps
+```
+
+`scripts/demo.py` requests FlashAttention 2, so use the per-mode scripts with
+`--device mps --attn-implementation sdpa`:
+
+```bash
+export PYTHONPATH=src
+python scripts/run_vqa.py --model Qwen-Drive-1.0-4B --device mps \
+    --image data/demo/frames/scene0_3.jpg --question "What should the ego vehicle do next?"
+
+python scripts/run_planning.py --model Qwen-Drive-1.0-4B --planner Qwen-Drive-1.0-4B/planner-rl \
+    --scenes data/demo/planning_scenes.jsonl --image-root data/demo \
+    --output outputs/planning_demo/predictions.jsonl --mode reasoning_planning --num-samples 6 \
+    --device mps --attn-implementation sdpa --num-workers 0
+
+python scripts/run_perception.py --vlm Qwen-Drive-1.0-4B --model Qwen-Drive-1.0-4B/perception \
+    --frames data/demo/perception --output outputs/perception_demo \
+    --device mps --attn-implementation sdpa
+```
+
+| Mode | Wall time on the demo data (one run, model load included) |
+| --- | --- |
+| VQA, one image | 18 s |
+| Reasoning planning, 4 scenes × 6 samples | 30 s (4.9 s per scene) |
+| Perception, 6 frames | 65 s (peak MPS allocation about 15 GB) |
+
+Against the demo ground truth the planned trajectories reach an ADE of 0.23–0.56 m, and
+75–100% of the predicted boxes lie within 2 m of a labelled object.
+
 ## Documentation
 
 | Doc | Contents |
