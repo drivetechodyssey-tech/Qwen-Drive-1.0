@@ -35,6 +35,20 @@ QUESTIONS = {
 
 # ----------------------------------------------------------------------------- 카메라 목록
 CALIB_PATH = HERE / "calib.json"      # 카메라 이름별 보정값(렌즈·화각·높이·기울기) — 다음 실행에 자동 적용된다
+SETTINGS_PATH = HERE / "settings.json"   # 화면에서 고른 것 중 다음 실행에도 남길 것: 답 언어, 답변 모델 정밀도(16/8비트)
+
+
+def load_settings() -> dict:
+    try:
+        return json.loads(SETTINGS_PATH.read_text())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_settings(**kv) -> None:
+    d = load_settings()
+    d.update(kv)
+    SETTINGS_PATH.write_text(json.dumps(d, ensure_ascii=False, indent=1))
 # 렌즈 프리셋: 16:9 영상의 수평 화각(도). 아이폰은 35 mm 환산 초점거리에서 계산(4:3 센서 대각 기준, 영상은 가로를 그대로 쓴다).
 # 연속성 카메라의 0.5×/1× 는 맥 메뉴막대의 카메라 메뉴에서 고르는 것이라 앱은 "어느 렌즈인지" 만 알려받는다. 값은 근사 — 「카메라」 뷰로 맞춘다.
 LENS_PRESETS = [
@@ -253,8 +267,15 @@ class State:
         self.quitting = False      # 완전 종료 (프로세스 끝)
         self.running = True        # 정지/다시 시작 — False 면 카메라·모델·작업자를 내리고 웹 서버만 남는다
         self.last_spec = source.spec
-        self.lang = args.lang
-        self.question = args.question or QUESTIONS[args.lang]
+        saved = load_settings()
+        self.lang = saved.get("lang", args.lang) if saved.get("lang") in QUESTIONS else args.lang
+        self.question = args.question or QUESTIONS[self.lang]
+        # 답변 모델 정밀도: bf16(원본) ↔ 8bit(MLX 양자화, 정규화 가중치 복원본). 폴더가 없는 쪽은 화면에서 비활성.
+        self.model_paths = {"bf16": str(args.model), "8bit": str(args.model_8bit)}
+        avail = [k for k, v in self.model_paths.items() if Path(v).exists()]     # 있는 폴더만 후보 (순서: bf16 → 8bit)
+        want = saved.get("model_variant", "bf16")
+        self.model_variant = want if want in avail else (avail[0] if avail else "bf16")
+        self.model_path = self.model_paths[self.model_variant]
         self.max_tokens = args.max_tokens
         self.interval = args.interval
         self.model_status = "loading"
@@ -294,6 +315,7 @@ class State:
         with self.lock:
             return {
                 "model_status": self.model_status, "paused": self.paused, "quitting": self.quitting, "running": self.running,
+                "model_variant": self.model_variant, "model_variants": {k: Path(v).exists() for k, v in self.model_paths.items()},
                 "lang": self.lang, "question": self.question,
                 "max_tokens": self.max_tokens, "interval": self.interval, "answer": self.answer, "answer_id": self.answer_id,
                 "analyzed_frame_id": self.analyzed_frame_id, "latency": round(self.latency, 2), "gen_s": round(self.gen_s, 2),
@@ -361,8 +383,8 @@ def inference_loop(state: State, model_path: str):
     from mlx_vlm.utils import load_config
     import mlx.core as mx
 
-    config = load_config(model_path)
-    model = processor = None
+    model = processor = config = None
+    loaded_path = None           # 지금 올라가 있는 모델 폴더 — state.model_path 와 다르면 갈아 끼운다(16↔8비트 스위치)
     last = (None, -1)
     while not state.quitting:
         if not state.running:
@@ -373,9 +395,30 @@ def inference_loop(state: State, model_path: str):
                     state.model_status = "stopped"
             time.sleep(0.2)
             continue
+        with state.lock:
+            want_path = state.model_path
+        if model is not None and want_path != loaded_path:
+            model = processor = None                      # 같은 스레드에서 내리고 다시 올린다 (MLX 는 스레드를 바꾸면 세그폴트)
+            mx.clear_cache()
         if model is None:
             t0 = time.time()
-            model, processor = load(model_path)
+            with state.lock:
+                state.model_status = "loading"
+            try:
+                config = load_config(want_path)
+                model, processor = load(want_path)
+            except Exception as exc:  # noqa: BLE001 — 폴더가 깨졌거나 없으면 화면에 알리고 다른 쪽(있는 폴더)으로 넘어간다
+                others = [k for k, v in state.model_paths.items() if v != want_path and Path(v).exists()]
+                with state.lock:
+                    state.error = f"모델 로드 실패({want_path}): {type(exc).__name__}: {exc}"[:300]
+                    if others:
+                        state.model_variant, state.model_path = others[0], state.model_paths[others[0]]
+                    else:
+                        state.model_status = "error"        # 둘 다 없다 — 화면에 오류만 띄우고 천천히 재시도
+                model = None
+                time.sleep(1 if others else 5)
+                continue
+            loaded_path = want_path
             last = (None, -1)
             with state.lock:
                 state.model_status = f"ready ({time.time() - t0:.1f}s)"
@@ -632,6 +675,16 @@ def make_handler(state: State, server_ref: dict):
                 self._json({"ok": True})
                 threading.Thread(target=shutdown, args=(state, server_ref["server"]), daemon=True).start()
                 return
+            if self.path == "/api/model":
+                v = data.get("variant")
+                if v in state.model_paths and Path(state.model_paths[v]).exists():
+                    with state.lock:
+                        state.model_variant, state.model_path = v, state.model_paths[v]
+                        if state.running:
+                            state.model_status = "loading"
+                    save_settings(model_variant=v)
+                    return self._json({"ok": True, "variant": v})
+                return self._json({"ok": False, "error": f"모델 폴더가 없다: {state.model_paths.get(v, v)}"})
             if self.path == "/api/stop":
                 stop_app(state)
                 return self._json({"ok": True, "running": False})
@@ -659,6 +712,7 @@ def make_handler(state: State, server_ref: dict):
                     if "lang" in data and data["lang"] in QUESTIONS:
                         state.lang = data["lang"]
                         state.question = QUESTIONS[state.lang]
+                        save_settings(lang=state.lang)
                     if data.get("question"):
                         state.question = str(data["question"])[:500]
                     if "max_tokens" in data:
@@ -693,7 +747,9 @@ def main():
     parser.add_argument("--source", default="camera:auto", help="camera:auto | camera:N | file:PATH | screen:N")
     parser.add_argument("--list-cameras", action="store_true", help="카메라 목록만 찍고 끝")
     parser.add_argument("--start", type=float, default=0.0, help="file: 시작 초")
-    parser.add_argument("--model", default=str(HERE.parent / "Qwen-Drive-VLM-hf"))
+    parser.add_argument("--model", default=str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-bf16"), help="답변 모델 bf16 (16비트)")
+    parser.add_argument("--model-8bit", default=str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-8bit"),
+                        help="답변 모델 8비트(MLX 양자화). 화면의 16/8비트 스위치로 실행 중에 바꾼다")
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--lang", default="ko", choices=list(QUESTIONS))
     parser.add_argument("--question", default=None)

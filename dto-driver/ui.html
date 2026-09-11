@@ -30,6 +30,11 @@
   .legend.hidden { display:none; }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
   .hint { font-size:12px; color:var(--dim); margin:6px 0 0; line-height:1.5; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }   /* 두 갈래 스위치 */
+  .seg button { border:0; border-radius:0; padding:6px 10px; font-size:13px; background:#1b2129; }
+  .seg button + button { border-left:1px solid var(--line); }
+  .seg button.on { background:var(--accent); color:#06281a; font-weight:700; }
+  .seg button:disabled { opacity:.35; cursor:default; }
   #lens { max-width:190px; }
   #camsel { max-width:230px; }
   .pair { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }   /* 라벨과 입력칸이 줄바꿈으로 갈라지지 않게 */
@@ -69,6 +74,8 @@
 <header>
   <h1>DTO Driver <span>Qwen-Drive 1.0 · mlx-vlm</span></h1>
   <span class="status"><span id="dot" class="dot"></span><span id="status">모델 올리는 중…</span></span>
+  <span class="seg" id="bitseg" title="답변 모델 정밀도. 8비트는 답이 약 1.7배 빠르고 메모리 3 GB 적게 쓴다 — 48답 비교에서 뜻은 같았다. 바꾸면 몇 초 다시 올린다"><button data-v="bf16">16비트</button><button data-v="8bit">8비트</button></span>
+  <span class="seg" id="langseg" title="답 언어 — 질문 문장도 함께 바뀐다"><button data-v="ko">한글</button><button data-v="en">English</button></span>
   <label>카메라</label>
   <select id="camsel"><option value="">불러오는 중…</option></select>
   <label>렌즈</label>
@@ -171,6 +178,11 @@ $('question').addEventListener('focus', () => editing = true);
 $('question').addEventListener('blur', () => editing = false);
 $('apply').onclick = () => post('/api/question', {question: $('question').value, lang: $('lang').value, max_tokens: +$('maxtok').value, interval: +$('interval').value}).then(() => { editing = false; });
 $('lang').onchange = () => post('/api/question', {lang: $('lang').value}).then(refresh);
+for (const b of $('langseg').querySelectorAll('button')) b.onclick = () => post('/api/question', {lang: b.dataset.v}).then(refresh);
+for (const b of $('bitseg').querySelectorAll('button')) b.onclick = () => post('/api/model', {variant: b.dataset.v}).then(r => { if (!r.ok) alert(r.error); refresh(); });
+function setSeg(id, value, avail) {
+  for (const b of $(id).querySelectorAll('button')) { b.classList.toggle('on', b.dataset.v === value); if (avail) { b.disabled = !avail[b.dataset.v]; if (b.disabled) b.title = '모델 폴더가 없다'; } }
+}
 $('pause').onclick = () => post('/api/pause', {});
 for (const id of ['fov', 'camh', 'pitch']) { $(id).addEventListener('focus', () => bevEditing = true); $(id).addEventListener('blur', () => bevEditing = false); }
 let lensFov = {};
@@ -272,7 +284,8 @@ async function refresh() {
   running = !!s.running;
   const ready = s.model_status.startsWith('ready');
   $('dot').className = 'dot ' + (!running ? '' : s.error ? 'bad' : ready ? 'ok' : '');
-  $('status').textContent = !running ? '정지됨' : (ready ? '모델 준비됨' : '모델 올리는 중…') + (s.paused ? ' · 답변 일시정지' : '');
+  $('status').textContent = !running ? '정지됨' : (ready ? '모델 준비됨' : s.model_status === 'error' ? '모델 오류 — 아래 메시지' : '모델 올리는 중…') + (s.paused ? ' · 답변 일시정지' : '');
+  setSeg('bitseg', s.model_variant, s.model_variants); setSeg('langseg', s.lang);
   $('stopstart').textContent = running ? '정지' : '다시 시작';
   $('stopstart').className = running ? 'warn' : 'primary';
   $('stopped').style.display = running ? 'none' : 'flex';

@@ -8,6 +8,7 @@ Qwen-Drive-1.0-4B-VLM-mlx-*/
 dto-driver/runs/
 dto-driver/logs/
 dto-driver/calib.json
+dto-driver/settings.json
 
 # 기타 산출물
 outputs/

@@ -10,11 +10,13 @@
 # 카메라 권한은 이 스크립트를 부른 앱에 붙는다. 터미널에서 부르면 권한 창 없이 거부될 수 있어서
 # make_app.sh 로 만든 "DTO Driver.app" 으로 켜는 걸 권한다 (README 의 '카메라 권한').
 #
-# 환경변수: DTO_DRIVER_VLM (질의응답 모델 폴더), DTO_DRIVER_PORT (기본 8790), DTO_NO_OPEN=1 (브라우저 안 엶)
+# 환경변수: DTO_DRIVER_VLM_8BIT · DTO_DRIVER_VLM_BF16 (답변 모델 폴더), DTO_DRIVER_PORT (기본 8790),
+#           DTO_NO_OPEN=1 (브라우저 안 엶)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$ROOT/.venv-mlx/bin/python"
-VLM="${DTO_DRIVER_VLM:-$ROOT/Qwen-Drive-1.0-4B-VLM-mlx-8bit}"
+VLM8="${DTO_DRIVER_VLM_8BIT:-$ROOT/Qwen-Drive-1.0-4B-VLM-mlx-8bit}"    # install.sh 가 받는다 (기본)
+VLM16="${DTO_DRIVER_VLM_BF16:-$ROOT/Qwen-Drive-1.0-4B-VLM-mlx-bf16}"   # 선택: install.sh --with-bf16
 SRC="${1:-camera:auto}"
 PORT="${DTO_DRIVER_PORT:-8790}"
 URL="http://127.0.0.1:$PORT"
@@ -22,7 +24,8 @@ LOG="$ROOT/dto-driver/logs/app.log"
 mkdir -p "$ROOT/dto-driver/logs"
 
 [ -x "$PY" ] || { echo "$PY 가 없다 — 먼저: bash dto-driver/install.sh"; exit 1; }
-[ -f "$VLM/config.json" ] || { echo "질의응답 모델이 없다: $VLM — 먼저: bash dto-driver/install.sh"; exit 1; }
+[ -f "$VLM8/config.json" ] || { echo "8비트 답변 모델이 없다: $VLM8 — 먼저: bash dto-driver/install.sh"; exit 1; }
+# 16비트 폴더는 없어도 된다 — 앱이 시작 때 있는 폴더 중에서 고르고, 없는 쪽 버튼은 화면에서 꺼진다.
 
 up() { curl -s -m 1 -o /dev/null "$URL/api/state"; }
 
@@ -34,7 +37,7 @@ fi
 
 cd "$ROOT" || exit 1
 echo "=== $(date '+%F %T') 시작: --source $SRC ${*:2}" >> "$LOG"
-nohup "$PY" dto-driver/app.py --source "$SRC" --port "$PORT" --model "$VLM" "${@:2}" >> "$LOG" 2>&1 &
+nohup "$PY" dto-driver/app.py --source "$SRC" --port "$PORT" --model "$VLM16" --model-8bit "$VLM8" "${@:2}" >> "$LOG" 2>&1 &
 echo $! > "$ROOT/dto-driver/logs/app.pid"
 
 # 서버가 뜰 때까지 (모델 로드 포함 보통 3~5초, 카메라 권한 창이 뜨면 그만큼 더)

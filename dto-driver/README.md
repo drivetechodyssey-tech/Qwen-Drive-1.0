@@ -41,6 +41,16 @@ bash dto-driver/run.sh camera:auto --no-bev   # 탑뷰 없이 답만
 답과 프레임은 `dto-driver/runs/<날짜-시각>/` 에 남는다 — `answers.jsonl` + `frame_*.jpg`, 탑뷰는 `bev.jsonl` + `bev_*.png`
 + `occ_*.png`(3D 점유 뷰를 볼 때만) + `map_*.png` + `cam_*.jpg`.
 
+## 헤더의 두 스위치
+
+- **8비트 / 16비트** — 답변 모델 정밀도. 기본 설치는 8비트만 받아서 16비트 버튼은 꺼져 있다.
+  16비트도 쓰려면 `bash dto-driver/install.sh --with-bf16` (+8.5GB) 로 받는다.
+  8비트는 답 생성이 약 1.5~1.75배 빠르고 메모리를 약 3GB 덜 쓴다. 데모 사진 48답 대조에서 사진과 어긋나는 새 오류는
+  없었다 ([모델 카드](https://huggingface.co/drivetechodyssey/Qwen-Drive-1.0-4B-VLM-mlx-8bit)). 바꾸면 모델을 다시 올리느라 몇 초 걸린다.
+- **한글 / English** — 답 언어. 질문 문장도 함께 바뀐다.
+- 두 선택은 `dto-driver/settings.json` 에 저장돼 다음에 켜도 유지된다 (git 에는 안 들어간다).
+  3D 탑뷰(인식)는 원본 PyTorch 가중치를 따로 쓰므로 이 스위치와 무관하다.
+
 ## 카메라 권한 — 앱 번들로 켠다
 
 macOS 카메라 권한은 "그 프로세스를 띄운 앱" 에 붙는다. 터미널처럼 카메라 사용 설명(`NSCameraUsageDescription`)이 없는 앱에서
