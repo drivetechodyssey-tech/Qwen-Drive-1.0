@@ -253,7 +253,14 @@ class Uni3DVoxelPoolDepth(nn.Module):
         B, num_sweep = voxel_space.shape[:2]
         voxel_space = voxel_space.flatten(0, 1)
         voxel_space = voxel_space.view(B, num_sweep, *voxel_space.shape[1:])
-        voxel_space = voxel_space.sum(1)
+        # Accumulate the sweeps one by one instead of ``.sum(1)``. On MPS with torch 2.13 a
+        # reduction over a non-leading dim silently returns wrong values once its result holds
+        # about 2^27 elements (fixed in torch 2.14), and this volume is 256 x 16 x 200 x 200 = 164M.
+        # Slice adds are exact on every device.
+        summed = voxel_space[:, 0]
+        for index in range(1, num_sweep):
+            summed = summed + voxel_space[:, index]
+        voxel_space = summed
         for layer in self.conv_layer:
             voxel_space = layer(voxel_space)
         return voxel_space
