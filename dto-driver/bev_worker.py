@@ -106,6 +106,8 @@ class Worker:
         self.processor = PerceptionProcessor(AutoTokenizer.from_pretrained(str(model_dir)))
         self.model.attach(vlm.to(device), self.processor)
         self.transformer = self.model.bev_modeling.head.transformer   # skip_occ 플래그를 여기 꽂는다
+        # 카메라 한 대는 복셀 볼륨의 전방 부채꼴만 채운다 — 3D 합성곱을 그 둘레에만 돌린다(결과는 전체 계산과 같다, view_transform 참고)
+        self.model.bev_modeling.view_trans.crop_frustum = True
         self.lock = threading.Lock()
 
     def infer(self, pil: Image.Image, fov: float, height: float, forward: float, thr: float, view: str = "bev", occ: bool = True,
@@ -439,6 +441,8 @@ def main():
         try:
             t0 = time.perf_counter()
             ref["worker"] = Worker(Path(args.model), args.device)
+            # 첫 프레임이 느리지 않게: GPU 커널 준비와 빈 볼륨 응답 계산을 준비 단계에서 끝낸다
+            ref["worker"].infer(Image.new("RGB", (1280, 720), (90, 90, 90)), 65, 1.5, 1.7, 0.25, view="bev", occ=True)
             ref["status"] = "ready"
             print(f"BEV 작업자 준비 {time.perf_counter() - t0:.1f}초", flush=True)
         except Exception as exc:  # noqa: BLE001
