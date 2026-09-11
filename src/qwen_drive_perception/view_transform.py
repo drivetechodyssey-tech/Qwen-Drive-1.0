@@ -141,8 +141,9 @@ class Uni3DVoxelPoolDepth(nn.Module):
         attribute so ``model.to(bfloat16)`` never cast it, and the inverse
         projection in ``coord_preparing`` runs in fp32.
         """
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        if self._frustum is None or self._frustum.device.type != device:
+        # Follow the module's own device so MPS (and any other non-CUDA backend) works.
+        device = next(self.parameters()).device
+        if self._frustum is None or self._frustum.device != device:
             self._frustum = torch.stack(
                 torch.meshgrid(
                     [

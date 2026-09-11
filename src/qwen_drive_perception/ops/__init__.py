@@ -120,6 +120,29 @@ class _VoxelPoolDepthCuda(torch.autograd.Function):
         return out.to(out_dtype)
 
 
+def _voxel_pool_depth_torch(img_feats, img_depth, point_indices, ranks, B, N_cam, X, Y, Z, D, H, W):
+    """Pure-torch voxel pooling for devices without the CUDA kernel (MPS, CPU).
+
+    Reproduces ``voxel_pool_depth_forward_all``: every valid frustum point adds
+    ``feat[image, :, h, w] * depth[image, d, h, w]`` to its voxel. ``ranks`` is already
+    the flat index into the ``[B, N_cam, X, Y, Z]`` output, so one ``index_add_``
+    replaces the kernel's sorted-interval sum. Accumulates in fp32 like the kernel.
+    """
+    _, _, feat_channels, _, _ = img_feats.shape
+    p = point_indices.long()
+    w = p % W
+    p = p // W
+    h = p % H
+    p = p // H
+    d = p % D
+    image = p // D  # (batch * N_sweep + sweep) * N_cam + cam, the kernel's image_index
+    feats = img_feats.reshape(-1, feat_channels, H, W)
+    weighted = feats[image, :, h, w].float() * img_depth[image, d, h, w].float().unsqueeze(1)
+    out = torch.zeros(B * N_cam * X * Y * Z, feat_channels, dtype=torch.float32, device=img_feats.device)
+    out.index_add_(0, ranks.long(), weighted)
+    return out.view(B, N_cam, X, Y, Z, feat_channels)
+
+
 def voxel_pool_depth(img_feats, img_depth, voxel_coords, mask, B, X, Y, Z):
     """Fuse image features with depth distributions into a voxel volume.
 
@@ -156,6 +179,9 @@ def voxel_pool_depth(img_feats, img_depth, voxel_coords, mask, B, X, Y, Z):
         + coords[:, 2] * Z
         + coords[:, 3]
     )
+    if not img_feats.is_cuda:
+        out = _voxel_pool_depth_torch(img_feats, img_depth, point_indices, ranks, B, N_cam, X, Y, Z, D, H, W)
+        return out.to(torch.promote_types(img_feats.dtype, img_depth.dtype))
     return _VoxelPoolDepthCuda.apply(
         img_feats, img_depth, coords, point_indices, ranks, B, N_sweep, N_cam, X, Y, Z, D, H, W
     )
