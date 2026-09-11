@@ -60,6 +60,14 @@ PY
 
 echo "$SHA" > "$ROOT/dto-driver/.synced-from"
 echo "개발본 $SHA 에서 가져옴 (지난번 $LAST)"
-SRC_CHANGES="$(git -C "$DEV" log --format='  %h %s' "$LAST..$SHA" -- src ':(exclude)*.pyc' ':(exclude)*egg-info*')"
-[ -n "$SRC_CHANGES" ] && { echo "⚠ 개발본 src/ 에 새 커밋이 있다 — 손으로 반영할지 본다:"; echo "$SRC_CHANGES"; }
+SRC_COMMITS="$(git -C "$DEV" log --format='%h' "$LAST..$SHA" -- src ':(exclude)*.pyc' ':(exclude)*egg-info*')"
+if [ -n "$SRC_COMMITS" ]; then
+  # src 는 자동으로 안 가져온다. 그런데 같은 커밋이 바꾼 앱 파일(bev_worker.py 등)은 위에서 이미 복사됐다 —
+  # 짝이 안 맞은 채 커밋되지 않게 그 파일을 같이 보여준다 (9/11 crop_frustum 에서 실제로 반쪽만 들어갈 뻔했다).
+  echo "⚠ 개발본 src/ 에 새 커밋이 있다 — src 는 안 가져왔다. 아래 '함께 바뀐 앱 파일' 은 이미 복사됐으니 짝을 맞출지 되돌릴지 정한다:"
+  for c in $SRC_COMMITS; do
+    echo "  $(git -C "$DEV" log -1 --format='%h %s' "$c")"
+    git -C "$DEV" show --stat --format= "$c" -- dto-driver | grep '|' | sed 's/^/      함께 바뀐 앱 파일: /' || true
+  done
+fi
 git -C "$ROOT" status --short dto-driver
