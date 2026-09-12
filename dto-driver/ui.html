@@ -48,6 +48,7 @@
   .viewgrid { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
   .viewcell { position:relative; background:#0f1317; border:1px solid var(--line); border-radius:10px; padding:8px; }
   .viewcell img { width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:6px; background:#0d1116; display:block; }
+  .viewcell img.dim { opacity:.3; }
   .viewcell .tag { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:700; margin-bottom:6px; }
   .viewcell .tag span { color:var(--dim); font-weight:500; }
   .viewcell select { width:100%; margin-top:6px; font-size:12px; padding:6px 8px; }
@@ -245,7 +246,7 @@ function setVal(id, v) { const el = $(id); if (document.activeElement === el || 
 function setSeg(id, value, avail) {
   for (const b of $(id).querySelectorAll('button')) { b.classList.toggle('on', b.dataset.v === String(value)); if (avail) { b.disabled = !avail[b.dataset.v]; if (b.disabled) b.title = '모델 폴더가 없다'; } }
 }
-let lastAnswerId = -1, lastLiveId = -1, lastBevId = -1, dead = false, camsLoaded = false, running = true, currentSource = '';
+let lastAnswerId = -1, lastLiveId = -1, lastBevId = -1, dead = false, camsLoaded = false, running = true, currentSource = '', camsFallback = false;
 
 // ── 머리글: 모드 · 정지 · 종료 ─────────────────────────────────────────────
 for (const b of $('modeseg').querySelectorAll('button')) b.onclick = () => post('/api/mode', {cams: +b.dataset.v}).then(refresh);
@@ -267,6 +268,7 @@ $('stopstart').onclick = async () => {
 async function loadCameras(refreshList) {
   try {
     const d = await (await fetch('/api/cameras' + (refreshList ? '?refresh=1' : ''))).json();
+    camsFallback = !!d.fallback;   // AVFoundation 조회가 실패해 ffmpeg 순서 — 번호가 실제 장치와 어긋날 수 있다
     const cams = d.cameras.filter(c => c.kind === 'camera');
     const opts = cams.map(c => `<option value="camera:${c.index}">${c.index} · ${c.name}</option>`).join('');
     const screens = d.cameras.filter(c => c.kind === 'screen').map(c => `<option value="screen:${c.index}">화면 캡처 ${c.index}</option>`).join('');
@@ -318,12 +320,20 @@ function renderCameras(s) {
   if (s.live_frame_id !== lastViewIds.front) { lastViewIds.front = s.live_frame_id; $('vfront').src = '/frame.jpg?which=live&v=' + s.live_frame_id; }
   if (document.activeElement !== $('camfront') && !$('camfront').disabled && [...$('camfront').options].some(o => o.value === s.source)) $('camfront').value = s.source;
   $('fpsfront').textContent = s.live_fps ? s.live_fps + ' fps' : '';
-  $('camnote').textContent = three ? '· 좌전·전방·우전 — 화면을 보고 고른다' : '· ' + (s.source_name || '');
+  // 정지 화면: 프레임 카운터는 도는데 그림이 같다 — 연속성 카메라가 일시정지된 상태 (아이폰 잠금 해제, 다른 iPhone 이 쓰는 중)
+  const fnote = s.error ? '끊김<br><span>' + s.error + '</span>' : s.live_frozen >= 3 ? `정지 화면 ${Math.round(s.live_frozen)}초<br><span>아이폰이면 잠겨 있어야 하고, 맥은 iPhone 연속성 카메라를 한 대만 쓴다</span>` : '';
+  $('nofront').innerHTML = fnote; $('nofront').classList.toggle('hidden', !fnote); $('vfront').classList.toggle('dim', !!fnote);
+  $('camnote').textContent = (three ? '· 좌전·전방·우전 — 화면을 보고 고른다' : '· ' + (s.source_name || '') + (s.error ? ' · 끊김' : s.live_frozen >= 3 ? ' · 정지 화면' : ''))
+    + (camsFallback ? ' · ⚠ 목록이 ffmpeg 순서라 이름표가 틀릴 수 있다(앱 로그 확인)' : '');
   // 좌전·우전
   for (const [view, imgId, noneId, selId, fpsId] of [['left', 'vleft', 'noleft', 'camleft', 'fpsleft'], ['right', 'vright', 'noright', 'camright', 'fpsright']]) {
     const a = s.aux && s.aux[view];
-    $(noneId).classList.toggle('hidden', !!a);
+    const note = !a ? '없음<br><span>전방 화면으로 채운다</span>'
+      : a.error ? '끊김 — 다시 붙이는 중…<br><span>' + a.error + '</span>'
+      : a.frozen >= 3 ? `정지 화면 ${Math.round(a.frozen)}초<br><span>맥은 iPhone 연속성 카메라를 한 대만 쓴다 — 다른 iPhone 이 연결돼 있으면 이쪽은 멈춘다. 한 대뿐이면 잠겨 있는지 확인</span>` : '';
+    $(noneId).innerHTML = note; $(noneId).classList.toggle('hidden', !note);
     $(imgId).style.visibility = a ? 'visible' : 'hidden';
+    $(imgId).classList.toggle('dim', !!(a && note));
     $(fpsId).textContent = a ? (a.fps + ' fps') : '';
     if (a && a.frame_id !== lastViewIds[view]) { lastViewIds[view] = a.frame_id; $(imgId).src = `/frame.jpg?which=${view}&v=${a.frame_id}`; }
     if (!a) lastViewIds[view] = -1;

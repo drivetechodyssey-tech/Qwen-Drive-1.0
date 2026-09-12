@@ -17,3 +17,6 @@ __pycache__/
 *.egg-info/
 *.log
 .DS_Store
+
+# 카메라 목록 도우미 — 앱이 첫 실행 때 swiftc 로 빌드한다
+dto-driver/list_cameras

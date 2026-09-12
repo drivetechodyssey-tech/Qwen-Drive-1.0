@@ -21,6 +21,7 @@ import re
 import subprocess
 import threading
 import time
+import zlib
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -121,9 +122,20 @@ def _avfoundation_cameras() -> list[dict]:
     script = HERE / "list_cameras.swift"
     if not script.exists():
         return []
+    exe = HERE / "list_cameras"      # swiftc 로 한 번 빌드해 둔다 — 스크립트 인터프리터는 앱 번들에서 띄운 환경에서 실패한 적이 있다(9/12)
     try:
-        out = subprocess.run(["swift", str(script)], capture_output=True, text=True, timeout=30)
-    except Exception:  # noqa: BLE001 — swift 가 없으면 ffmpeg 로
+        if not exe.exists() or exe.stat().st_mtime < script.stat().st_mtime:
+            # arch -arm64: 앱 번들에서 띄운 프로세스는 자식을 x86_64 로 띄워 arm64 전용 xcrun 을 못 읽었다(9/12 실측)
+            r = subprocess.run(["/usr/bin/arch", "-arm64", "/usr/bin/swiftc", "-O", str(script), "-o", str(exe)],
+                               capture_output=True, text=True, timeout=180)
+            if r.returncode != 0:
+                print(f"카메라 목록: swiftc 빌드 실패(rc={r.returncode}) — {r.stderr.strip()[-400:]}", flush=True)
+        cmd = [str(exe)] if exe.exists() else ["/usr/bin/arch", "-arm64", "/usr/bin/swift", str(script)]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if out.returncode != 0:
+            print(f"카메라 목록: {cmd[0]} 실패(rc={out.returncode}) — {out.stderr.strip()[-400:]}", flush=True)
+    except Exception as exc:  # noqa: BLE001 — swift 가 없거나 죽으면 ffmpeg 로
+        print(f"카메라 목록: AVFoundation 조회 실패 — {type(exc).__name__}: {exc}", flush=True)
         return []
     cams = []
     for line in out.stdout.splitlines():
@@ -131,6 +143,8 @@ def _avfoundation_cameras() -> list[dict]:
         if len(parts) >= 2 and parts[0].strip().isdigit():
             cams.append({"index": int(parts[0]), "name": parts[1].strip(), "kind": "camera",
                          "uid": parts[2].strip() if len(parts) > 2 else ""})
+    if not cams:
+        print("카메라 목록: AVFoundation 조회가 비었다 — ffmpeg 목록으로 물러난다(번호가 실제와 어긋날 수 있다)", flush=True)
     return cams
 
 
@@ -262,6 +276,8 @@ class Source:
         self.frame_time = 0.0
         self.fps_measured = 0.0
         self.error = ""
+        self.frozen_since = 0.0    # 같은 그림이 계속 오기 시작한 시각 — 연속성 카메라가 일시정지되면 카운터는 돌고 그림만 멈춘다
+        self._sig, self._sig_t = None, 0.0
         self.lock = threading.Lock()
         self.stop = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
@@ -275,6 +291,10 @@ class Source:
             self.frame = frame
             self.frame_id += 1
             self.frame_time = now
+            if now - self._sig_t >= 0.5:      # 0.5초마다 축소 샘플을 비교 — 진짜 카메라는 센서 노이즈로 늘 다르다
+                sig = zlib.crc32(frame[::32, ::32].tobytes())
+                self.frozen_since = (self.frozen_since or self._sig_t) if sig == self._sig else 0.0
+                self._sig, self._sig_t = sig, now
             if now - self.last_kept >= 0.5:
                 self.history.append((frame, now))
                 self.last_kept = now
@@ -358,6 +378,10 @@ class Source:
                     self.fps_measured, n, t0 = n / (time.time() - t0), 0, time.time()
         finally:
             proc.terminate()
+
+    def frozen_s(self) -> float:
+        """같은 그림이 몇 초째인가 (0 이면 살아 있는 영상)."""
+        return round(time.time() - self.frozen_since, 1) if self.frozen_since else 0.0
 
     def latest(self):
         with self.lock:
@@ -504,12 +528,12 @@ class State:
                 "analyzed_frame_id": self.analyzed_frame_id, "latency": round(self.latency, 2), "gen_s": round(self.gen_s, 2),
                 "prompt_tokens": self.prompt_tokens, "generation_tokens": self.generation_tokens, "gen_tps": round(self.gen_tps, 1),
                 "history": self.history[-20:], "cycles": self.cycles, "error": self.error or source.error,
-                "source": source.spec, "source_name": source.name, "live_frame_id": live_id, "live_fps": round(source.fps_measured, 1),
+                "source": source.spec, "source_name": source.name, "live_frame_id": live_id, "live_fps": round(source.fps_measured, 1), "live_frozen": source.frozen_s(),
                 "live_age": round(time.time() - live_time, 1) if live_time else None, "run_dir": str(self.run_dir),
                 "bev": dict(self.bev), "lens_presets": LENS_PRESETS, "cams": self.cams,
                 "plan": dict(self.plan, speed_age=round(time.time() - self.plan_gps_t, 1) if self.plan_gps_t else None),
                 "aux": {v: ({"spec": src.spec, "name": src.name, "fps": round(src.fps_measured, 1),
-                             "frame_id": src.frame_id, "error": src.error}
+                             "frame_id": src.frame_id, "error": src.error, "frozen": src.frozen_s()}
                             if src else None) for v, src in self.aux.items()},
             }
 
@@ -598,6 +622,39 @@ def start_app(state: "State"):
 
 
 # ----------------------------------------------------------------------------- 추론 루프 (답변)
+def camera_watchdog(state: "State"):
+    """끊긴 카메라를 다시 붙인다. 아이폰이 재시작·업데이트·케이블 빠짐으로 사라졌다 돌아오면 설정에 남긴 uid 로 다시 연다.
+    정지 화면(프레임은 오는데 그림이 같음)은 장치 쪽 일시정지라 다시 열어도 소용없다 — 화면에만 표시한다."""
+    last_try: dict = {}
+    while not state.quitting:
+        time.sleep(3)
+        if not state.running:
+            continue
+        for view in ("front", "left", "right"):
+            src = state.source if view == "front" else state.aux.get(view)
+            if view != "front" and src is None:
+                if state.cams != 3 or not load_settings().get(view):
+                    continue                      # 사용자가 「없음」으로 둔 칸은 건드리지 않는다
+            elif src is None or src.kind != "camera":
+                continue
+            elif not (src.error or (src.frame_time and time.time() - src.frame_time > 5)):
+                continue
+            if time.time() - last_try.get(view, 0) < 8:
+                continue
+            last_try[view] = time.time()
+            spec = saved_camera_spec(view)         # 번호는 장치가 빠지면 밀리므로 uid 로 다시 찾는다
+            if not spec or (view != "front" and spec == state.source.spec):
+                continue
+            try:
+                if view == "front":
+                    state.switch_source(spec)
+                else:
+                    state.set_aux(view, spec)
+            except Exception as exc:  # noqa: BLE001
+                if src is not None:
+                    src.error = src.error or f"{exc}"
+
+
 def inference_loop(state: State, model_path: str):
     """답변 스레드 — 프로세스가 사는 동안 하나만 돈다.
 
@@ -1070,7 +1127,9 @@ def make_handler(state: State, server_ref: dict):
             elif path == "/api/state":
                 self._json(state.snapshot())
             elif path == "/api/cameras":
-                self._json({"cameras": list_cameras("refresh=1" in self.path), "current": state.source.spec})
+                cams = list_cameras("refresh=1" in self.path)
+                self._json({"cameras": cams, "current": state.source.spec,
+                            "fallback": any("ffmpeg_index" in c for c in cams)})   # ffmpeg 순서면 번호를 못 믿는다
             elif path == "/frame.jpg":
                 which = "analyzed"
                 for w in ("live", "left", "right"):
@@ -1274,12 +1333,15 @@ def main():
     source = open_source(args.source, args.start, args.width, main_thread=True)
     state = State(args, source)
     apply_camera_calib(state, source)      # 카메라면 저장된 보정값 또는 렌즈 기본값(아이폰 메인 1× 72° / 맥북 65°)
+    if source.kind == "camera" and not load_settings().get("front"):
+        remember_camera("front", source)  # 자동으로 고른 카메라도 남긴다 — 끊겼다 돌아올 때 uid 로 다시 찾으려면
     restore_aux(state)                     # 3대 모드면 좌전·우전도 지난번 것으로
     threading.Thread(target=inference_loop, args=(state, args.model), daemon=True).start()
     if args.bev:
         threading.Thread(target=bev_loop, args=(state, args.bev_port), daemon=True).start()
         threading.Thread(target=plan_loop, args=(state, args.bev_port), daemon=True).start()
     threading.Thread(target=speed_loop, args=(state,), daemon=True).start()   # CPU 만 쓴다 — 탑뷰를 꺼도 돈다
+    threading.Thread(target=camera_watchdog, args=(state,), daemon=True).start()
     server_ref: dict = {}
     server = QuietHTTPServer(("127.0.0.1", args.port), make_handler(state, server_ref))
     server_ref["server"] = server
