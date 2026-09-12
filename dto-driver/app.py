@@ -111,9 +111,11 @@ def apply_camera_calib(state: "State", source) -> None:
 
 
 def _avfoundation_cameras() -> list[dict]:
-    """OpenCV 가 장치를 여는 그 배열을 Swift 로 물어본다 — 이름도 순서도 시스템 것 그대로.
+    """OpenCV 가 장치를 여는 그 배열을 Swift 로 물어본다 — 이름은 시스템 것 그대로, 순서는 OpenCV 와 같게.
 
-    ffmpeg 의 -list_devices 는 다른 API 라 순서가 어긋난다(실측 2026-09-11). Swift 가 없거나
+    OpenCV(cap_avfoundation_mac.mm)는 devicesWithMediaType: 목록을 **uniqueID 순으로 정렬**해서 N번째를 연다.
+    Swift 도 같은 정렬을 한다 — 빼먹으면 맥북 카메라에 "Insta360" 이 붙는다(2026-09-11 실측, 네 대를 번호로
+    열어 찍은 프레임으로 확인). ffmpeg 의 -list_devices 는 다른 API 라 순서가 어긋난다. Swift 가 없거나
     실패하면 빈 목록을 돌려주고 호출한 쪽이 ffmpeg 로 물러난다. 조회에 약 0.9초.
     """
     script = HERE / "list_cameras.swift"
@@ -151,9 +153,9 @@ def _ffmpeg_devices(force: bool = False) -> str:
 def list_cameras(refresh: bool = False) -> list[dict]:
     """카메라·화면 목록. 이름은 시스템이 주는 그대로 쓴다(가공하지 않는다).
 
-    카메라는 AVFoundation(OpenCV 와 같은 API)에서, 화면 캡처 항목은 거기 없으므로 ffmpeg 목록에서 가져온다.
-    **그래도 이름이 그 번호의 장치라는 보장은 100% 가 아니다** — 그래서 화면이 좌전·전방·우전 영상을
-    나란히 띄운다. 보고 고르면 이름이 맞든 틀리든 상관없다.
+    카메라는 AVFoundation(OpenCV 와 같은 API, 같은 uniqueID 정렬)에서, 화면 캡처 항목은 거기 없으므로 ffmpeg 목록에서 가져온다.
+    같은 API·같은 정렬이라 번호가 그 장치다(2026-09-11 네 대 실측). ffmpeg 목록으로 물러났을 때만 번호가 어긋날 수 있고,
+    그래서 화면이 좌전·전방·우전 영상을 나란히 띄운다 — 보고 고르면 어느 경우든 확인된다.
     """
     video = _ffmpeg_devices(refresh).split("audio devices")[0]
     cams = _avfoundation_cameras()
