@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
+import math
 from contextlib import nullcontext
 import json
 import os
@@ -35,6 +37,7 @@ class QuietHTTPServer(ThreadingHTTPServer):
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
 QUESTIONS = {
@@ -107,25 +110,62 @@ def apply_camera_calib(state: "State", source) -> None:
             state.bev["calib_from"] = "default"
 
 
-def list_cameras() -> list[dict]:
-    """macOS(avfoundation) 비디오 장치 목록. OpenCV 의 카메라 번호와 같은 순서다."""
-    try:
-        out = subprocess.run(["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-                             capture_output=True, text=True, timeout=10).stderr
-    except Exception:  # noqa: BLE001 — ffmpeg 가 없으면 빈 목록
+def _avfoundation_cameras() -> list[dict]:
+    """OpenCV 가 장치를 여는 그 배열을 Swift 로 물어본다 — 이름도 순서도 시스템 것 그대로.
+
+    ffmpeg 의 -list_devices 는 다른 API 라 순서가 어긋난다(실측 2026-09-11). Swift 가 없거나
+    실패하면 빈 목록을 돌려주고 호출한 쪽이 ffmpeg 로 물러난다. 조회에 약 0.9초.
+    """
+    script = HERE / "list_cameras.swift"
+    if not script.exists():
         return []
-    video = out.split("audio devices")[0]
+    try:
+        out = subprocess.run(["swift", str(script)], capture_output=True, text=True, timeout=30)
+    except Exception:  # noqa: BLE001 — swift 가 없으면 ffmpeg 로
+        return []
     cams = []
+    for line in out.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0].strip().isdigit():
+            cams.append({"index": int(parts[0]), "name": parts[1].strip(), "kind": "camera",
+                         "uid": parts[2].strip() if len(parts) > 2 else ""})
+    return cams
+
+
+_ffmpeg_cache: dict = {"out": None}
+
+
+def _ffmpeg_devices(force: bool = False) -> str:
+    """ffmpeg 의 장치 목록. **10초쯤 걸린다**(카메라를 하나하나 건드린다) — 화면 캡처 항목을
+    얻는 데만 쓰므로 한 번만 부르고 캐시한다. 「새로고침」 을 누르면 다시 받는다."""
+    if _ffmpeg_cache["out"] is None or force:
+        try:
+            _ffmpeg_cache["out"] = subprocess.run(
+                ["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                capture_output=True, text=True, timeout=30).stderr
+        except Exception:  # noqa: BLE001
+            _ffmpeg_cache["out"] = ""
+    return _ffmpeg_cache["out"]
+
+
+def list_cameras(refresh: bool = False) -> list[dict]:
+    """카메라·화면 목록. 이름은 시스템이 주는 그대로 쓴다(가공하지 않는다).
+
+    카메라는 AVFoundation(OpenCV 와 같은 API)에서, 화면 캡처 항목은 거기 없으므로 ffmpeg 목록에서 가져온다.
+    **그래도 이름이 그 번호의 장치라는 보장은 100% 가 아니다** — 그래서 화면이 좌전·전방·우전 영상을
+    나란히 띄운다. 보고 고르면 이름이 맞든 틀리든 상관없다.
+    """
+    video = _ffmpeg_devices(refresh).split("audio devices")[0]
+    cams = _avfoundation_cameras()
+    fallback = not cams
     cv_index = 0
     for m in re.finditer(r"\] \[(\d+)\] (.+)$", video, re.M):
         name = m.group(2).strip()
         low = name.lower()
         if low.startswith("capture screen"):
             cams.append({"index": int(m.group(1)), "name": name, "kind": "screen"})
-        elif "desk view" in low:
-            continue   # 가상 카메라 — OpenCV 가 열지 못한다 (목록에서 뺀다)
-        else:
-            # OpenCV 의 카메라 번호는 ffmpeg 목록에서 Desk View·화면을 뺀 순서다
+        elif fallback and "desk view" not in low:
+            # AVFoundation 조회가 안 될 때만: ffmpeg 목록에서 Desk View 를 빼고 번호를 매긴다
             cams.append({"index": cv_index, "name": name, "kind": "camera", "ffmpeg_index": int(m.group(1))})
             cv_index += 1
     return cams
@@ -156,7 +196,15 @@ class Source:
         self.start = start
         self.width = width
         self.cap = cap             # 카메라는 호출한 쪽이 메인 스레드에서 미리 열어 줄 수 있다 (권한 창은 메인 스레드에서만 뜬다)
+        self.speed_pair = None     # 속도 추정기가 가져갈 (이전, 현재) 프레임 짝
         self.frame = None          # BGR ndarray
+        # 경로 계획은 0.5초 간격 4장(t-1.5s ~ t-0s)을 요구한다. 30fps 를 다 들고 있으면 메모리가 아까워
+        # 0.5초마다 한 장씩만 남긴다 (4장 ≈ 11MB).
+        self.history: deque = deque(maxlen=4)
+        self.last_kept = 0.0
+        # 속도 추정용 기준 프레임. 30fps 인접 프레임은 이동이 0.2 m 남짓이라 픽셀 변위가 작다 —
+        # 0.15초쯤 벌어진 짝이 광류에 알맞다.
+        self.speed_ref = None
         self.frame_id = 0
         self.frame_time = 0.0
         self.fps_measured = 0.0
@@ -169,10 +217,17 @@ class Source:
         h, w = frame.shape[:2]
         if w > self.width:
             frame = cv2.resize(frame, (self.width, int(h * self.width / w)), interpolation=cv2.INTER_AREA)
+        now = time.time()
         with self.lock:
             self.frame = frame
             self.frame_id += 1
-            self.frame_time = time.time()
+            self.frame_time = now
+            if now - self.last_kept >= 0.5:
+                self.history.append((frame, now))
+                self.last_kept = now
+            if self.speed_ref is None or now - self.speed_ref[1] >= 0.15:
+                self.speed_pair = (self.speed_ref, (frame, now)) if self.speed_ref else None
+                self.speed_ref = (frame, now)
 
     def _run(self):
         try:
@@ -255,6 +310,57 @@ class Source:
         with self.lock:
             return self.frame, self.frame_id, self.frame_time
 
+    def recent_four(self):
+        """오래된 것부터 4장. 아직 1.5초가 안 찼으면 가장 오래된 것으로 앞을 채운다(학습 때의 history_padding 과 같은 처리)."""
+        with self.lock:
+            frames = list(self.history)
+        if not frames:
+            return None, 0.0
+        while len(frames) < 4:
+            frames.insert(0, frames[0])
+        return [f for f, _ in frames], frames[-1][1]
+
+
+def probe_camera(index: int, seconds: float = 3.0) -> dict:
+    """지금 쓰는 입력은 그대로 두고 다른 카메라를 잠깐 열어본다.
+
+    카메라 두 대를 동시에 잡을 수 있는지 보는 진단이다(경로 계획의 좌전·우전 뷰를 채우려면 그게 전제).
+    권한은 이 프로세스를 띄운 앱 번들에 붙어 있으므로, 터미널에서 직접 띄운 앱으로는 못 연다.
+    """
+    cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
+    if not cap.isOpened():
+        return {"ok": False, "index": index, "error": "열리지 않았다 — 카메라 권한이 없거나 다른 앱이 독점 중이거나 장치가 없다"}
+    try:
+        frames, shape, bright, last, first_at = 0, None, 0.0, None, None
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            ok, f = cap.read()
+            if ok:
+                frames += 1
+                shape = [int(f.shape[1]), int(f.shape[0])]
+                bright = float(f.mean())
+                last = f
+                if first_at is None:
+                    first_at = time.time() - t0     # 연속성 카메라는 붙는 데 2~3초, 내장은 즉시 — 이름표보다 이게 낫다
+            elif frames == 0:
+                time.sleep(0.1)            # 연속성 카메라는 붙는 데 2~3초 걸린다
+        dt = time.time() - t0
+        # 이름표는 믿을 게 못 된다(ffmpeg 목록 순서와 OpenCV 가 여는 번호가 어긋난 적이 있다) —
+        # 마지막 프레임을 함께 돌려줘서 어느 카메라인지 눈으로 가린다.
+        jpg = ""
+        if last is not None:
+            small = cv2.resize(last, (480, int(last.shape[0] * 480 / last.shape[1])), interpolation=cv2.INTER_AREA)
+            ok_enc, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok_enc:
+                jpg = base64.b64encode(buf.tobytes()).decode()
+        return {"ok": frames > 0, "index": index, "frames": frames, "fps": round(frames / dt, 1),
+                "size": shape, "brightness": round(bright, 1), "jpg_b64": jpg,
+                "first_frame_s": None if first_at is None else round(first_at, 2),
+                "guess": "" if first_at is None else ("연속성(아이폰·아이패드)" if first_at > 0.8 else "내장 또는 USB"),
+                "error": "" if frames else "열리긴 했는데 프레임이 오지 않았다"}
+    finally:
+        cap.release()
+
 
 def open_source(spec: str, start: float, width: int, main_thread: bool) -> Source:
     """입력원을 만든다. 카메라는 메인 스레드에서 미리 열어 첫 실행 때 권한 창이 뜨게 한다."""
@@ -307,9 +413,22 @@ class State:
         # 3D 맵(BEV) — 별도 작업자 프로세스가 만든 탑뷰 PNG 와 요약
         self.bev = {"enabled": args.bev, "status": "off" if not args.bev else "starting", "id": 0, "frame_id": 0,
                     "latency": 0.0, "boxes": 0, "objects": {}, "occ_cells": 0, "error": "",
-                    "view": "bev", "occ": True, "has_occ": False, "occ_img": False,   # view: 화면이 보는 그림, occ: 점유 계산 켬
+                    "view": "bev", "occ": True, "has_occ": False, "occ_img": False, "cams": ["front"],   # view: 화면이 보는 그림, occ: 점유 계산 켬
                     "fov": args.camera_fov, "height": args.camera_height, "forward": args.camera_forward, "thr": args.bev_thr,
-                    "pitch": args.camera_pitch, "lens": "custom", "calib_from": ""}   # lens: 프리셋 id, calib_from: saved|default|""
+                    "pitch": args.camera_pitch, "lens": "custom", "calib_from": "",   # lens: 프리셋 id, calib_from: saved|default|""
+                    # 좌전·우전은 화각·기울기·yaw 를 따로 준다(높이·전방거리는 같은 차라 전방 값을 쓴다).
+                    # yaw 는 차 기준 좌우 회전, + 가 왼쪽 — 데모(nuplan)의 좌전·우전이 ±55° 다.
+                    "aux_cal": {"left": {"fov": args.camera_fov, "pitch": args.camera_pitch, "yaw": 55.0},
+                                "right": {"fov": args.camera_fov, "pitch": args.camera_pitch, "yaw": -55.0}}}
+        # 경로 계획(Planning Expert). 카메라 한 대라 좌·우회전에서 크게 틀린다 — warn 을 화면에 띄운다.
+        self.plan = {"enabled": False, "status": "off", "id": 0, "nav": 0, "speed": 0.0, "speed_src": "manual",
+                     "speed_age": None, "interval": args.plan_interval, "samples": args.plan_samples,
+                     "reasoning": "", "text": "", "distance": 0.0, "spread": 0.0, "latency": 0.0, "error": "",
+                     "speed_n": 0, "speed_spread": 0.0, "real_views": ["front"]}
+        # 좌전·우전 카메라(있으면). 경로 계획에만 쓴다 — 탑뷰(인식)와 답변은 전방 한 대로 돈다.
+        self.aux: dict = {"left": None, "right": None}          # view → Source | None
+        self.plan_traj = []        # 채택 궤적 [50, 3] — 화면 눈금용
+        self.plan_gps_t = 0.0
         self.bev_png = b""
         self.occ_png = b""         # 3D 점유(복셀) 그림 — 화면이 3D 점유 뷰일 때만 온다
         self.map_png = b""         # 지도 분할 그림 — 같은 프레임
@@ -334,7 +453,38 @@ class State:
                 "source": source.spec, "source_name": source.name, "live_frame_id": live_id, "live_fps": round(source.fps_measured, 1),
                 "live_age": round(time.time() - live_time, 1) if live_time else None, "run_dir": str(self.run_dir),
                 "bev": dict(self.bev), "lens_presets": LENS_PRESETS,
+                "plan": dict(self.plan, speed_age=round(time.time() - self.plan_gps_t, 1) if self.plan_gps_t else None),
+                "aux": {v: ({"spec": src.spec, "name": src.name, "fps": round(src.fps_measured, 1),
+                             "frame_id": src.frame_id, "error": src.error}
+                            if src else None) for v, src in self.aux.items()},
             }
+
+    def set_aux(self, view: str, spec: str) -> str:
+        """좌전·우전 카메라를 바꾸거나(spec) 끈다(빈 문자열). HTTP 스레드에서 호출."""
+        if view not in self.aux:
+            raise ValueError(f"모르는 뷰: {view}")
+        old = self.aux[view]
+        if not spec:
+            self.aux[view] = None
+            if old:
+                old.stop.set()
+            return ""
+        if spec == self.source.spec:
+            raise RuntimeError("전방 카메라와 같은 장치는 쓸 수 없다 — 한 장치는 한 뷰에만")
+        for other, src in self.aux.items():
+            if other != view and src and src.spec == spec:
+                raise RuntimeError(f"이미 {other} 에 쓰고 있는 장치다")
+        new = open_source(spec, self.args.start, self.args.width, main_thread=False)
+        deadline = time.time() + 6                 # 아이폰·USB 웹캠은 붙는 데 2~3초
+        while time.time() < deadline and new.frame is None and not new.error:
+            time.sleep(0.1)
+        if new.error or new.frame is None:
+            new.stop.set()
+            raise RuntimeError(new.error or "6초 안에 프레임이 오지 않았다")
+        self.aux[view] = new
+        if old:
+            old.stop.set()
+        return new.name
 
     def switch_source(self, spec: str) -> str:
         """카메라를 바꾼다 (HTTP 스레드에서 호출). 첫 카메라 권한은 시작 때 메인 스레드에서 이미 받았다고 본다."""
@@ -346,6 +496,10 @@ class State:
         if new.error or new.frame is None:
             new.stop.set()
             raise RuntimeError(new.error or "5초 안에 프레임이 오지 않았다 — 이전 카메라를 유지")
+        for view, src in list(self.aux.items()):     # 새 전방과 겹치는 보조 카메라는 뗀다
+            if src and src.spec == new.spec:
+                src.stop.set()
+                self.aux[view] = None
         self.source = new
         self.last_spec = new.spec
         old.stop.set()
@@ -359,11 +513,16 @@ def stop_app(state: "State"):
     state.running = False
     state.source.stop.set()
     state.source.fps_measured = 0.0
+    for view, src in list(state.aux.items()):
+        if src:
+            src.stop.set()
+            state.aux[view] = None
     proc = state.bev_proc
     if proc is not None and proc.poll() is None:
         proc.terminate()
     with state.lock:
         state.bev.update(status="stopped" if state.args.bev else "off", error="")
+        state.plan.update(status="stopped" if state.plan["enabled"] else "off", error="")
 
 
 def start_app(state: "State"):
@@ -380,6 +539,7 @@ def start_app(state: "State"):
     # 답변 스레드는 이미 살아 있다(모델만 다시 올린다). 탑뷰 작업자 연결 스레드만 새로 띄운다.
     if state.args.bev:
         threading.Thread(target=bev_loop, args=(state, state.args.bev_port), daemon=True).start()
+        threading.Thread(target=plan_loop, args=(state, state.args.bev_port), daemon=True).start()
 
 
 # ----------------------------------------------------------------------------- 추론 루프 (답변)
@@ -562,8 +722,23 @@ def bev_loop(state: State, port: int):
             else:
                 last = (source, frame_id)
                 _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                req = urllib.request.Request(f"{base}/infer?fov={fov}&height={height}&forward={forward}&pitch={pitch}&thr={thr}&view={view}&occ={1 if occ_on else 0}",
-                                             data=jpeg.tobytes(), headers={"Content-Type": "image/jpeg"}, method="POST")
+                cams = [{"view": "front", "jpg": base64.b64encode(jpeg.tobytes()).decode(),
+                         "fov": fov, "height": height, "forward": forward, "pitch": pitch, "yaw": 0.0}]
+                # 좌전·우전 카메라가 붙어 있으면 인식에도 넣는다 — 탑뷰가 그만큼 넓게 채워진다(느려진다)
+                with state.lock:
+                    aux_cal = {k: dict(v) for k, v in state.bev["aux_cal"].items()}
+                for v, src in state.aux.items():
+                    af = src.latest()[0] if src else None
+                    if af is None:
+                        continue
+                    _, ajpg = cv2.imencode(".jpg", af, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    cal = aux_cal.get(v, {})
+                    cams.append({"view": v, "jpg": base64.b64encode(ajpg.tobytes()).decode(),
+                                 "fov": cal.get("fov", fov), "height": height, "forward": forward,
+                                 "pitch": cal.get("pitch", pitch), "yaw": cal.get("yaw", 0.0)})
+                req = urllib.request.Request(f"{base}/infer?thr={thr}&view={view}&occ={1 if occ_on else 0}",
+                                             data=json.dumps({"cams": cams}).encode(),
+                                             headers={"Content-Type": "application/json"}, method="POST")
                 try:
                     with urllib.request.urlopen(req, timeout=120) as r:
                         out = json.loads(r.read())
@@ -581,7 +756,8 @@ def bev_loop(state: State, port: int):
                 state.cam_jpg = base64.b64decode(out["cam_jpg_b64"]) if out.get("cam_jpg_b64") else b""
                 state.bev.update(id=state.bev["id"] + 1, frame_id=frame_id, latency=round(time.time() - frame_time, 2),
                                  boxes=out.get("boxes", 0), objects=out.get("objects", {}), occ_cells=out.get("occ_cells"), error="",
-                                 has_occ=bool(out.get("has_occ")), occ_img=bool(state.occ_png))
+                                 has_occ=bool(out.get("has_occ")), occ_img=bool(state.occ_png),
+                                 cams=out.get("cams", ["front"]))
                 # 탑뷰 기록: 그림 + 한 줄 요약 + 그때의 카메라 프레임 (나중에 "탑뷰 로그 봐봐" 가 가능하도록)
                 n = state.bev["id"]
                 (state.run_dir / f"bev_{n:06d}.png").write_bytes(state.bev_png)
@@ -603,6 +779,184 @@ def bev_loop(state: State, port: int):
         with state.lock:
             state.bev.update(status="error", error="작업자 종료: " + (proc.stderr.read() or "")[-400:])
     state.bev_proc = None
+
+
+# ----------------------------------------------------------------------------- 영상으로 속도 재기
+# 지면이 평평하다고 보고, 도로면 점이 화면에서 뒤로 흐르는 양을 거리로 되돌려 전진 속도를 얻는다.
+# 카메라 화각·높이·기울기는 탑뷰가 쓰는 그 값을 그대로 쓴다 — 그게 틀리면 속도도 같은 비율로 틀린다.
+# 검증: 카메라 값을 정확히 아는 합성 장면에서 2/5/8 m/s → 2.01/4.95/7.95 (14 m/s 는 13.3 으로 5% 낮다).
+# 실제 주행에서 계기판과 맞춰본 적은 없다.
+def _road_mask(w, h, fx, pitch_deg, height, forward, x_range=(5.0, 30.0), half_width=3.0):
+    """지면의 '앞 5~30 m × 좌우 3 m' 를 화면에 투영한 사다리꼴 — 갓길에 선 차·쓰레기통을 처음부터 뺀다."""
+    th = math.radians(pitch_deg)
+    pts = []
+    for X, Y in ((x_range[0], half_width), (x_range[1], half_width), (x_range[1], -half_width), (x_range[0], -half_width)):
+        d = X - forward
+        if d <= 0.1:
+            continue
+        z2 = d * math.cos(th) + height * math.sin(th)
+        y2 = -d * math.sin(th) + height * math.cos(th)
+        if z2 <= 0.1:
+            continue
+        pts.append((w / 2 + fx * (-Y) / z2, h / 2 + fx * y2 / z2))
+    mask = np.zeros((h, w), np.uint8)
+    if len(pts) == 4:
+        cv2.fillPoly(mask, [np.array(pts, np.int32)], 255)
+    return mask
+
+
+def estimate_speed(prev, cur, dt: float, fov: float, height: float, pitch: float, forward: float):
+    """(속도 m/s, 표본 수, 분포 폭 m/s). 못 재면 (None, 0, 0)."""
+    if dt <= 0.01:
+        return None, 0, 0.0
+    g0, g1 = cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY), cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY)
+    h, w = g0.shape
+    fx = (w / 2) / math.tan(math.radians(fov) / 2)
+    mask = _road_mask(w, h, fx, pitch, height, forward)
+    if not mask.any():
+        return None, 0, 0.0
+    pts = cv2.goodFeaturesToTrack(g0, maxCorners=400, qualityLevel=0.003, minDistance=6, mask=mask)
+    if pts is None or len(pts) < 10:
+        return None, 0, 0.0
+    lk = dict(winSize=(31, 31), maxLevel=5,
+              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+    nxt, st, _ = cv2.calcOpticalFlowPyrLK(g0, g1, pts, None, **lk)
+    back, st2, _ = cv2.calcOpticalFlowPyrLK(g1, g0, nxt, None, **lk)      # 앞뒤로 추적해 제자리에 돌아오는 것만 믿는다
+    ok = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm(back - pts, axis=2).ravel() < 1.5)
+    if ok.sum() < 8:
+        return None, 0, 0.0
+    p0, p1 = pts[ok].reshape(-1, 2), nxt[ok].reshape(-1, 2)
+    th = math.radians(pitch)
+
+    def to_ground(p):
+        dy, dz = (p[:, 1] - h / 2) / fx, np.ones(len(p))
+        yp = dy * math.cos(th) + dz * math.sin(th)
+        zp = -dy * math.sin(th) + dz * math.cos(th)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = np.where(yp > 1e-6, height / yp, np.nan)   # 지평선 위는 지면을 안 만난다
+        return forward + t * zp
+
+    X0, X1 = to_ground(p0), to_ground(p1)
+    good = np.isfinite(X0) & np.isfinite(X1) & (X0 > 4) & (X0 < 35)
+    if good.sum() < 8:
+        return None, 0, 0.0
+    v = np.sort((X0[good] - X1[good]) / dt)                # 자차가 앞으로 가면 지면 점은 뒤로 온다
+    # 지면 점이면 거리와 무관하게 같은 값을 준다 — 1 m/s 창에 가장 많이 모인 덩어리를 고르고,
+    # 남은 표본의 폭(10~90분위)을 함께 돌려준다. 폭이 넓으면 지면이 아닌 것을 보고 있다는 뜻이다.
+    best, best_n, best_slice = float(np.median(v)), 0, v
+    for i in range(len(v)):
+        j = int(np.searchsorted(v, v[i] + 1.0))
+        if j - i > best_n:
+            best_n, best, best_slice = j - i, float(np.median(v[i:j])), v[i:j]
+    spread = float(np.percentile(v, 90) - np.percentile(v, 10))
+    return max(0.0, best), int(best_n), round(spread, 2)
+
+
+def speed_loop(state: State):
+    """0.3초마다 속도를 재서 최근 5개의 중앙값을 들고 있는다 (CPU 만 쓴다 — GPU 순번과 무관)."""
+    window: deque = deque(maxlen=5)
+    while not state.quitting:
+        if not state.running:
+            window.clear()
+            time.sleep(0.5)
+            continue
+        with state.lock:
+            want = state.plan["speed_src"] == "video"
+            fov, height, pitch, forward = state.bev["fov"], state.bev["height"], state.bev["pitch"], state.bev["forward"]
+        pair = state.source.speed_pair if want else None
+        if pair is None:
+            time.sleep(0.3)
+            continue
+        (prev, t_prev), (cur, t_cur) = pair
+        try:
+            v, n, spread = estimate_speed(prev, cur, t_cur - t_prev, fov, height, pitch, forward)
+        except Exception as exc:  # noqa: BLE001
+            with state.lock:
+                state.plan["error"] = f"속도 추정: {type(exc).__name__}: {exc}"
+            time.sleep(1.0)
+            continue
+        if v is not None:
+            window.append(v)
+            with state.lock:
+                if state.plan["speed_src"] == "video":      # 그 사이 사용자가 바꿨으면 덮어쓰지 않는다
+                    state.plan["speed"] = round(float(np.median(window)), 2)
+                    state.plan["speed_n"] = n
+                    state.plan["speed_spread"] = spread
+                    state.plan_gps_t = time.time()
+        time.sleep(0.3)
+
+
+# ----------------------------------------------------------------------------- 경로 계획 루프
+def plan_loop(state: State, port: int):
+    """탑뷰 작업자에게 프레임 4장(1.5초)을 보내 5초 앞 궤적을 받아온다.
+
+    작업자는 bev_loop 이 띄운 그 프로세스다 — 플래너(2.1GB)는 같은 VLM 위에 얹혀 있어 따로 띄우지 않는다.
+    궤적은 작업자가 다음 탑뷰 그림에 직접 겹쳐 그리므로, 여기서 받는 건 숫자와 판단 문장뿐이다.
+    """
+    base = f"http://127.0.0.1:{port}"
+    while not state.quitting and state.running:
+        with state.lock:
+            p = dict(state.plan)
+            bev_ready = state.bev.get("status") == "ready"
+        if not p["enabled"]:
+            time.sleep(0.3)
+            continue
+        if not bev_ready:                     # 작업자를 bev_loop 이 올리는 중 — 기다린다
+            with state.lock:
+                state.plan["status"] = "waiting"
+            time.sleep(0.5)
+            continue
+        source = state.source
+        frames, frame_time = source.recent_four()
+        if not frames:
+            time.sleep(0.3)
+            continue
+
+        def encode(fs):
+            out = []
+            for f in fs:
+                _, jpeg = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                out.append(base64.b64encode(jpeg.tobytes()).decode())
+            return out
+
+        views = {"front": encode(frames)}
+        for view, src in state.aux.items():            # 좌전·우전이 붙어 있으면 그 화면도 보낸다
+            aux_frames = src.recent_four()[0] if src else None
+            views[view] = encode(aux_frames) if aux_frames else None
+        body = json.dumps({"views": views, "speed": p["speed"], "nav": p["nav"],
+                           "samples": p["samples"], "reasoning": True}).encode()
+        err, out = "", {}
+        with state.gpu:                       # GPU 순번 — 답변·탑뷰와 번갈아
+            req = urllib.request.Request(base + "/plan", data=body,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    out = json.loads(r.read())
+                err = out.get("error", "")
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+        with state.lock:
+            if err:
+                state.plan.update(status="error", error=err)
+            else:
+                state.plan_traj = out.get("trajectories", [[]])[0]
+                n = state.plan["id"] + 1
+                state.plan.update(status="ready", id=n, error="", reasoning=out.get("reasoning", ""),
+                                  distance=out.get("distance", 0.0), spread=out.get("spread", 0.0),
+                                  real_views=out.get("real_views", ["front"]),
+                                  latency=round(time.time() - frame_time, 2))
+                with open(state.run_dir / "plan.jsonl", "a") as f:
+                    f.write(json.dumps({"t": datetime.now().isoformat(timespec="seconds"), "id": n,
+                                        "nav": p["nav"], "speed": p["speed"], "speed_src": p["speed_src"],
+                                        "real_views": out.get("real_views", ["front"]),
+                                        "reasoning": out.get("reasoning", ""), "distance": out.get("distance"),
+                                        "spread": out.get("spread"), "worker_s": out.get("latency"),
+                                        "trajectory": out.get("trajectories", [[]])[0]}, ensure_ascii=False) + "\n")
+        wait = max(0.0, float(p["interval"]))
+        slept = 0.0
+        while slept < wait and state.running and not state.quitting:   # 간격을 바꾸면 바로 반영되게 잘게 잔다
+            time.sleep(0.2)
+            slept += 0.2
 
 
 # ----------------------------------------------------------------------------- 종료
@@ -657,9 +1011,18 @@ def make_handler(state: State, server_ref: dict):
             elif path == "/api/state":
                 self._json(state.snapshot())
             elif path == "/api/cameras":
-                self._json({"cameras": list_cameras(), "current": state.source.spec})
+                self._json({"cameras": list_cameras("refresh=1" in self.path), "current": state.source.spec})
             elif path == "/frame.jpg":
-                which = "live" if "which=live" in self.path else "analyzed"
+                which = "analyzed"
+                for w in ("live", "left", "right"):
+                    if f"which={w}" in self.path:
+                        which = w
+                if which in ("left", "right"):          # 좌전·우전 카메라 — 화면에서 눈으로 맞추라고 내보낸다
+                    src = state.aux.get(which)
+                    frame = src.latest()[0] if src else None
+                    body = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes() if frame is not None else b""
+                    self._send(200 if body else 404, body, "image/jpeg")
+                    return
                 if which == "live":
                     frame, _, _ = state.source.latest()
                     body = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes() if frame is not None else b""
@@ -704,6 +1067,43 @@ def make_handler(state: State, server_ref: dict):
                     save_settings(model_variant=v)
                     return self._json({"ok": True, "variant": v})
                 return self._json({"ok": False, "error": f"모델 폴더가 없다: {state.model_paths.get(v, v)}"})
+            if self.path == "/api/aux-calib":
+                # 좌전·우전 카메라의 화각·기울기·yaw (인식에 쓰인다)
+                v = str(data.get("view", ""))
+                with state.lock:
+                    if v not in state.bev["aux_cal"]:
+                        return self._json({"ok": False, "error": f"모르는 뷰: {v}"})
+                    for key in ("fov", "pitch", "yaw"):
+                        if key in data:
+                            state.bev["aux_cal"][v][key] = float(data[key])
+                    return self._json({"ok": True, "aux_cal": state.bev["aux_cal"]})
+            if self.path == "/api/view-camera":
+                # 좌전·우전 카메라 배정 (빈 spec 이면 끈다). 경로 계획에만 쓰인다.
+                try:
+                    name = state.set_aux(str(data.get("view", "")), str(data.get("spec", "")))
+                    return self._json({"ok": True, "view": data.get("view"), "name": name})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json({"ok": False, "error": f"{exc}"})
+            if self.path == "/api/probe":
+                # 진단: 지금 입력 말고 다른 카메라도 동시에 열리는지 (HTTP 스레드에서 바로 — 몇 초 걸린다)
+                return self._json(probe_camera(int(data.get("index", 0)), float(data.get("seconds", 3.0))))
+            if self.path == "/api/plan":
+                with state.lock:
+                    for key, cast in (("enabled", bool), ("nav", int), ("interval", float), ("samples", int)):
+                        if key in data:
+                            state.plan[key] = cast(data[key])
+                    if data.get("speed_src") in ("manual", "gps", "video"):
+                        state.plan["speed_src"] = data["speed_src"]
+                        if data["speed_src"] == "video":
+                            state.plan.update(speed_n=0, speed_spread=0.0)   # 새로 재는 동안 옛 표본 수를 안 남긴다
+                    if "speed" in data and data["speed"] is not None:
+                        state.plan["speed"] = max(0.0, float(data["speed"]))
+                        state.plan_gps_t = time.time()
+                    if not state.plan["enabled"]:
+                        state.plan["status"] = "off"
+                    elif state.plan["status"] in ("off", "stopped"):
+                        state.plan["status"] = "waiting"
+                return self._json({"ok": True, "plan": dict(state.plan)})
             if self.path == "/api/stop":
                 stop_app(state)
                 return self._json({"ok": True, "running": False})
@@ -782,6 +1182,8 @@ def main():
     parser.add_argument("--camera-forward", type=float, default=1.7, help="자차 원점에서 카메라까지 앞으로(m)")
     parser.add_argument("--camera-pitch", type=float, default=0.0, help="카메라 기울기(도, + 가 아래를 향함). 카메라 입력은 calib.json 저장값이 우선")
     parser.add_argument("--bev-thr", type=float, default=0.25, help="검출 상자 점수 문턱")
+    parser.add_argument("--plan-interval", type=float, default=6.0, help="경로 계획 사이 간격(초) — 한 번에 4~5초 걸린다")
+    parser.add_argument("--plan-samples", type=int, default=6, help="한 번에 뽑는 궤적 후보 수 (퍼짐이 곧 모델의 망설임)")
     parser.add_argument("--gpu-share", choices=("alternate", "parallel"), default="alternate",
                         help="답변과 탑뷰의 GPU 사용: alternate=번갈아 하나씩(각자 혼자일 때 속도), parallel=동시에(둘 다 느려짐)")
     args = parser.parse_args()
@@ -797,6 +1199,8 @@ def main():
     threading.Thread(target=inference_loop, args=(state, args.model), daemon=True).start()
     if args.bev:
         threading.Thread(target=bev_loop, args=(state, args.bev_port), daemon=True).start()
+        threading.Thread(target=plan_loop, args=(state, args.bev_port), daemon=True).start()
+    threading.Thread(target=speed_loop, args=(state,), daemon=True).start()   # CPU 만 쓴다 — 탑뷰를 꺼도 돈다
     server_ref: dict = {}
     server = QuietHTTPServer(("127.0.0.1", args.port), make_handler(state, server_ref))
     server_ref["server"] = server

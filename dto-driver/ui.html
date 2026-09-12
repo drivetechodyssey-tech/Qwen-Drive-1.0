@@ -62,6 +62,26 @@
   .hist li { padding:8px 0; border-top:1px solid var(--line); font-size:14px; line-height:1.4; }
   .hist li .t { color:var(--dim); font-size:12px; margin-right:8px; }
   .err { color:var(--bad); font-size:13px; white-space:pre-wrap; margin:8px 0 0; }
+  .warnbox { border:1px solid #b8860b; background:#2a2410; color:#f0c674; border-radius:8px; padding:8px 10px; font-size:12px; line-height:1.5; margin:8px 0 0; }
+  .warnbox.hidden { display:none; }
+  .planline { font-size:13px; line-height:1.5; margin-top:8px; color:var(--fg); }
+  .planline b { color:var(--accent); }
+  .viewgrid { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; margin-top:10px; }
+  .viewcell { position:relative; }
+  .viewcell img { width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:6px; background:#0d1116; display:block; }
+  .viewcell select { width:100%; margin-top:4px; font-size:12px; }
+  .viewtag { position:absolute; top:4px; left:6px; font-size:11px; font-weight:700; color:#fff;
+             background:rgba(0,0,0,.55); padding:1px 6px; border-radius:4px; z-index:1; }
+  .viewnone { position:absolute; inset:0; bottom:26px; display:flex; flex-direction:column; align-items:center;
+              justify-content:center; font-size:12px; color:var(--dim); text-align:center; line-height:1.5; }
+  .viewnone span { font-size:11px; opacity:.75; }
+  .viewnone.hidden { display:none; }
+  .viewcal { display:flex; gap:4px; margin-top:3px; align-items:center; }
+  /* 칸이 좁다 — 글자를 입력칸 위에 놓고 줄바꿈을 막는다(가로로 붙이면 '화 각' 처럼 쪼개진다) */
+  .viewcal label { display:flex; flex-direction:column; gap:1px; font-size:9px; color:var(--dim);
+                   flex:1; min-width:0; white-space:nowrap; }
+  .viewcal input { width:100%; min-width:0; font-size:11px; padding:2px 3px; }
+  .calnote { font-size:10px; color:var(--dim); opacity:.7; }
   .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; font-size:13px; color:var(--dim); }
   .kv b { color:var(--fg); font-weight:600; }
   #dead { position:fixed; inset:0; background:rgba(0,0,0,.88); display:none; align-items:center; justify-content:center; text-align:center; font-size:18px; line-height:1.6; padding:40px; z-index:9; }
@@ -86,7 +106,7 @@
   <button class="warn" id="stopstart" title="카메라·모델·탑뷰 작업자를 내리거나 다시 올린다 (웹 서버는 남는다)">정지</button>
   <button class="danger" id="quit" style="font-size:12px;padding:6px 10px" title="프로세스를 끝낸다 — 다시 켜려면 독의 DTO Driver 아이콘">완전 종료</button>
 </header>
-<div class="notice" id="safety-notice">연구·시연용입니다. 운전 판단에 쓰지 마세요 — 답과 3D 탑뷰는 틀릴 수 있고 몇 초 늦습니다. 운전 중에는 화면을 보지 마세요.</div>
+<div class="notice" id="safety-notice">연구·시연용입니다. 운전 판단에 쓰지 마세요 — 답·3D 탑뷰·경로 계획은 틀릴 수 있고 몇 초 늦습니다. 운전 중에는 화면을 보지 마세요.</div>
 <main>
   <section>
     <div class="panel">
@@ -127,6 +147,55 @@
         <button id="bevapply">적용</button>
       </div>
       <p class="hint" id="calibnote"></p>
+      <div class="row" style="border-top:1px solid var(--line); padding-top:10px">
+        <b style="font-size:13px">경로 계획</b>
+        <button id="plantoggle" title="5초 앞 궤적을 뽑아 탑뷰 위에 겹쳐 그린다. 한 번에 4~5초 걸리고 답변·탑뷰와 GPU 를 나눠 쓴다">켜기</button>
+        <span class="seg" id="navseg" title="내비가 지시하는 다음 행동 — 모델에 그대로 전달된다"><button data-v="0">직진</button><button data-v="1">좌회전</button><button data-v="2">우회전</button></span>
+        <span class="pair"><label>속도 m/s</label><input type="number" id="planspeed" min="0" max="40" step="0.5" style="width:70px"></span>
+        <span class="seg" id="srcseg">
+          <button data-v="manual" title="옆 칸에 직접 넣은 값을 쓴다">직접</button>
+          <button data-v="gps" title="브라우저 위치 서비스의 속도. 맥북에는 GPS 칩이 없어 실내·정차 중에는 비고, 차 안에서도 아이폰만큼 정확하진 않다">GPS</button>
+          <button data-v="video" title="화면 속 도로면이 뒤로 흐르는 양으로 전진 속도를 역산한다. 카메라 화각·높이·기울기 값이 맞아야 맞는다 — 실제 주행에서 계기판과 맞춰본 적은 없다">영상</button>
+        </span>
+        <span class="pair"><label>간격 초</label><input type="number" id="planint" min="1" max="60" step="1" style="width:60px"></span>
+        <button id="planapply">적용</button>
+      </div>
+      <div class="viewgrid">
+        <div class="viewcell">
+          <span class="viewtag">좌전</span>
+          <img id="vleft" alt=""><div class="viewnone" id="noleft">카메라 없음<br><span>전방 화면으로 채웁니다</span></div>
+          <select id="camleft"><option value="">없음</option></select>
+          <div class="viewcal">
+            <label title="이 카메라의 수평 화각(도)">화각°<input type="number" id="lfov" min="10" max="130" step="1"></label>
+            <label title="기울기(도) — + 가 아래를 봄">기울°<input type="number" id="lpitch" min="-20" max="20" step="0.5"></label>
+            <label title="차 기준으로 왼쪽으로 튼 각도(도). 데모의 좌전 카메라는 55°">좌우°<input type="number" id="lyaw" min="0" max="90" step="5"></label>
+          </div>
+        </div>
+        <div class="viewcell">
+          <span class="viewtag">전방</span>
+          <img id="vfront" alt=""><div class="viewnone hidden" id="nofront"></div>
+          <select id="camfrontsel"></select>
+          <div class="viewcal"><span class="calnote">화각·기울기는 아래 보정 줄에서</span></div>
+        </div>
+        <div class="viewcell">
+          <span class="viewtag">우전</span>
+          <img id="vright" alt=""><div class="viewnone" id="noright">카메라 없음<br><span>전방 화면으로 채웁니다</span></div>
+          <select id="camright"><option value="">없음</option></select>
+          <div class="viewcal">
+            <label title="이 카메라의 수평 화각(도)">화각°<input type="number" id="rfov" min="10" max="130" step="1"></label>
+            <label title="기울기(도) — + 가 아래를 봄">기울°<input type="number" id="rpitch" min="-20" max="20" step="0.5"></label>
+            <label title="차 기준으로 오른쪽으로 튼 각도(도, 음수). 데모의 우전 카메라는 −55°">좌우°<input type="number" id="ryaw" min="-90" max="0" step="5"></label>
+          </div>
+        </div>
+      </div>
+      <p class="hint">모델이 읽는 세 방향이다. 화면을 보고 카메라를 고른다 — 목록의 이름이 실제 장치와 다를 수 있다
+        (시스템이 매기는 순서와 실제로 열리는 순서가 어긋날 때가 있다). 비워 두면 그 방향은 전방 화면으로 채운다.
+        <b>좌전·우전을 배정하면 탑뷰(인식)에도 함께 들어가</b> 앞 부채꼴 밖까지 채워진다 — 대신 느려진다.
+        「좌우」는 그 카메라를 차 기준으로 얼마나 틀어 달았는지다(데모 기준 ±55°) — 이 값이 틀리면 탑뷰에서 물체가 엉뚱한 방향에 찍힌다.</p>
+      <p class="warnbox hidden" id="planwarn"></p>
+      <p class="planline" id="planreason"></p>
+      <p class="hint" id="planmeta"></p>
+      <p class="err" id="planerror"></p>
       <p class="hint">연속성 카메라의 렌즈(0.5×/1×)는 맥 메뉴막대의 카메라 메뉴에서 고른다 — 앱은 어느 렌즈인지만 알려받는다. 센터 스테이지·데스크 뷰는 끈다.
       「카메라」 뷰에서 상자가 차 위에 앉도록 맞춘다: 상자가 떠 있으면 기울기를 − 쪽으로, 파묻히면 + 쪽으로, 전체가 크거나 작으면 위의 렌즈(화각). 적용하면 이 카메라 이름으로 저장돼 다음부터 자동 적용된다.</p>
       <p class="err" id="beverror"></p>
@@ -235,23 +304,173 @@ $('stopstart').onclick = async () => {
   $('stopstart').disabled = false;
   refresh();
 };
-async function loadCameras() {
+async function loadCameras(refresh) {
   try {
-    const d = await (await fetch('/api/cameras')).json();
+    const d = await (await fetch('/api/cameras' + (refresh ? '?refresh=1' : ''))).json();
     const sel = $('camsel');
     sel.innerHTML = d.cameras.filter(c => c.kind === 'camera').map(c => `<option value="camera:${c.index}">${c.name}</option>`).join('')
       + d.cameras.filter(c => c.kind === 'screen').map(c => `<option value="screen:${c.index}">화면 캡처 ${c.index}</option>`).join('');
     if (![...sel.options].some(o => o.value === d.current)) sel.insertAdjacentHTML('afterbegin', `<option value="${d.current}">${d.current}</option>`);
     sel.value = d.current; camsLoaded = true;
+    fillViewSelects(d.cameras);
   } catch (e) { $('camsel').innerHTML = '<option value="">목록 실패</option>'; }
 }
-$('camrefresh').onclick = loadCameras;
+$('camrefresh').onclick = () => loadCameras(true);     // 화면 캡처 목록까지 다시 받는다(10초쯤)
 $('camsel').onchange = async () => {
   const r = await post('/api/source', {source: $('camsel').value});
   if (!r.ok) alert('카메라 전환 실패: ' + r.error);
   lastLiveId = -1; lastAnswerId = -1; lastBevId = -1;
 };
 const BEV_STATUS = {off: '꺼짐', stopped: '정지됨', starting: '작업자 올리는 중…', ready: '전방 부채꼴 · ~4초마다', error: '오류'};
+// ── 경로 계획 ───────────────────────────────────────────────────────────────
+// 화면에 적는 숫자는 데모 4장면 실측(같은 시드, 3뷰 원본 vs 전방 복사)에서 온 것이다.
+const PLAN_STATUS = {off: '꺼짐', waiting: '작업자 기다리는 중', ready: '동작 중', stopped: '정지됨', error: '오류'};
+// 경고는 '가려는 방향의 카메라가 있는가' 로 갈린다 — 데모 4장면 실측(같은 시드, 5초 ADE)
+function planWarnText(nav, real) {
+  const has = v => (real || ['front']).includes(v);
+  const wanted = nav === 1 ? 'left' : nav === 2 ? 'right' : null;
+  const both = has('left') && has('right');
+  if (both) return '좌·우전이 모두 실제 화면이다 — 모델이 요구하는 3뷰를 그대로 채웠다.';
+  if (wanted && has(wanted)) {
+    return nav === 1
+      ? '좌회전: 왼쪽이 실제 화면이다. 데모 기준 5초 오차 0.38 m 로 3대(0.24)에 거의 붙는다. 오른쪽은 전방 화면으로 채워져 있다.'
+      : '우회전: 오른쪽이 실제 화면이다. 데모 기준 5초 오차 0.57 m 로 3대(0.59)와 사실상 같다. 왼쪽은 전방 화면으로 채워져 있다.';
+  }
+  if (wanted) {
+    const other = has(nav === 1 ? 'right' : 'left');
+    const base = nav === 1
+      ? '좌회전인데 왼쪽 시야가 없다. 데모 대조 5초 오차 0.24 → 2.24 m, 끝점 6 m.'
+      : '우회전인데 오른쪽 시야가 없다. 데모 대조 5초 오차 0.59 → 2.87 m, 끝점 6 m.';
+    return base + (other ? ' 반대쪽 카메라는 거의 회복시키지 못한다(1.34 / 2.78 m).' : '')
+      + ' 판단 문장은 그때도 그럴듯했으니 글만 보고 믿지 말 것.';
+  }
+  return has('left') || has('right')
+    ? '직진: 한쪽만 실제 화면이라 좌우가 비대칭이다 — 데모에서는 이 구성이 1대일 때보다 나빴다(0.36 → 0.88~1.01 m).'
+    : '카메라가 한 대라 좌·우전 뷰에 같은 전방 화면을 넣는다. 직진에서는 견딘다 — 데모 대조 5초 오차 0.36 → 0.74 m.';
+}
+let planEditing = false, lastPlanId = 0, gpsWatch = null, gpsError = '';   // gpsError 는 브라우저 쪽 오류 — 서버 상태에는 없어서 따로 들고 있는다
+for (const id of ['planspeed', 'planint']) { $(id).addEventListener('focus', () => planEditing = true); $(id).addEventListener('blur', () => planEditing = false); }
+$('plantoggle').onclick = () => post('/api/plan', {enabled: $('plantoggle').dataset.enabled !== '1'});
+$('planapply').onclick = () => post('/api/plan', {speed: +$('planspeed').value, speed_src: 'manual', interval: +$('planint').value}).then(() => { planEditing = false; });
+for (const b of $('navseg').querySelectorAll('button')) b.onclick = () => post('/api/plan', {nav: +b.dataset.v});
+for (const b of $('srcseg').querySelectorAll('button')) b.onclick = () => setSpeedSrc(b.dataset.v);
+function setSpeedSrc(src) {
+  if (gpsWatch !== null) { navigator.geolocation.clearWatch(gpsWatch); gpsWatch = null; }
+  gpsError = '';
+  if (src === 'gps') {
+    if (!navigator.geolocation) { gpsError = '이 브라우저에 위치 서비스가 없다'; return post('/api/plan', {speed_src: 'manual'}); }
+    // coords.speed 는 m/s. 정지 중이거나 실내면 null 로 온다 — 그때는 마지막 값을 그대로 둔다.
+    gpsWatch = navigator.geolocation.watchPosition(
+      pos => { if (pos.coords.speed != null && !Number.isNaN(pos.coords.speed)) post('/api/plan', {speed: pos.coords.speed, speed_src: 'gps'}); },
+      err => { gpsError = 'GPS: ' + err.message + ' — 「직접」이나 「영상」으로 바꾼다'; post('/api/plan', {speed_src: 'manual'}); },
+      {enableHighAccuracy: true, maximumAge: 1000, timeout: 10000});
+  }
+  return post('/api/plan', {speed_src: src});
+}
+
+// 세 방향 카메라 — 이름은 시스템이 주는 그대로 두고, 화면을 보고 고른다.
+// (시스템 목록 순서와 실제로 열리는 순서가 어긋날 때가 있어 이름만으로는 못 가린다.)
+let camOptions = '';
+function fillViewSelects(cameras) {
+  const cams = cameras.filter(c => c.kind === 'camera');
+  camOptions = cams.map(c => `<option value="camera:${c.index}">${c.index} · ${c.name}</option>`).join('');
+  for (const id of ['camleft', 'camright']) {
+    const sel = $(id), keep = sel.value;
+    sel.innerHTML = '<option value="">없음</option>' + camOptions;
+    sel.value = keep;
+  }
+  const f = $('camfrontsel'), keepF = f.value;
+  f.innerHTML = camOptions;
+  f.value = keepF;
+}
+for (const [id, view] of [['camleft', 'left'], ['camright', 'right']]) {
+  $(id).onchange = async () => {
+    const sel = $(id);
+    sel.disabled = true;
+    const r = await post('/api/view-camera', {view, spec: sel.value});
+    sel.disabled = false;
+    if (!r.ok) { $('planerror').textContent = r.error || '카메라를 열지 못했다'; sel.value = ''; }
+    else $('planerror').textContent = '';
+  };
+}
+$('camfrontsel').onchange = async () => {      // 전방은 앱 전체의 입력원이다 — 헤더 드롭다운과 같은 것
+  const sel = $('camfrontsel');
+  sel.disabled = true;
+  const r = await post('/api/source', {source: sel.value});
+  sel.disabled = false;
+  if (!r.ok) $('planerror').textContent = r.error || '카메라를 열지 못했다';
+  else { $('planerror').textContent = ''; $('camsel').value = sel.value; }
+};
+
+// 좌전·우전 보정 — 값을 바꾸면 바로 인식에 반영된다(다음 탑뷰 프레임부터)
+let calEditing = false;
+for (const [view, ids] of [['left', ['lfov', 'lpitch', 'lyaw']], ['right', ['rfov', 'rpitch', 'ryaw']]]) {
+  for (const id of ids) {
+    $(id).addEventListener('focus', () => calEditing = true);
+    $(id).addEventListener('blur', () => calEditing = false);
+    $(id).onchange = () => post('/api/aux-calib', {
+      view, fov: +$(ids[0]).value, pitch: +$(ids[1]).value, yaw: +$(ids[2]).value});
+  }
+}
+
+let lastViewIds = {front: -1, left: -1, right: -1};
+function renderViews(s) {
+  const cal = s.bev && s.bev.aux_cal;
+  if (cal && !calEditing) {
+    for (const [view, ids] of [['left', ['lfov', 'lpitch', 'lyaw']], ['right', ['rfov', 'rpitch', 'ryaw']]]) {
+      const c = cal[view];
+      if (!c) continue;
+      $(ids[0]).value = c.fov; $(ids[1]).value = c.pitch; $(ids[2]).value = c.yaw;
+    }
+  }
+  // 전방
+  if (s.live_frame_id !== lastViewIds.front) {
+    lastViewIds.front = s.live_frame_id;
+    $('vfront').src = '/frame.jpg?which=live&v=' + s.live_frame_id;
+  }
+  if (document.activeElement !== $('camfrontsel') && !$('camfrontsel').disabled) {
+    if ([...$('camfrontsel').options].some(o => o.value === s.source)) $('camfrontsel').value = s.source;
+  }
+  // 좌전·우전
+  for (const [view, imgId, noneId, selId] of [['left', 'vleft', 'noleft', 'camleft'], ['right', 'vright', 'noright', 'camright']]) {
+    const a = s.aux && s.aux[view];
+    $(noneId).classList.toggle('hidden', !!a);
+    $(imgId).style.visibility = a ? 'visible' : 'hidden';
+    if (a && a.frame_id !== lastViewIds[view]) {
+      lastViewIds[view] = a.frame_id;
+      $(imgId).src = `/frame.jpg?which=${view}&v=${a.frame_id}`;
+    }
+    if (!a) lastViewIds[view] = -1;
+    const sel = $(selId);
+    if (document.activeElement !== sel && !sel.disabled) sel.value = a ? a.spec : '';
+  }
+}
+
+function renderPlan(p, aux, frontName) {
+  $('plantoggle').textContent = p.enabled ? '끄기' : '켜기';
+  $('plantoggle').dataset.enabled = p.enabled ? '1' : '0';
+  setSeg('navseg', String(p.nav));
+  setSeg('srcseg', p.speed_src);
+  $('planspeed').disabled = p.speed_src !== 'manual';        // GPS·영상일 때는 앱이 채우는 칸이다
+  if (!planEditing) { $('planspeed').value = p.speed; $('planint').value = p.interval; }
+  $('planwarn').classList.toggle('hidden', !p.enabled);
+  const how = {gps: 'GPS 속도로', video: '영상에서 잰 속도로', manual: '입력한 속도로'}[p.speed_src] || '입력한 속도로';
+  $('planwarn').textContent = planWarnText(p.nav, p.real_views) + ' 자차 속도·궤적은 ' + how + ' 등속 직진을 가정해 채운다 — 실제 조향·가감속은 안 들어간다.'
+    + (p.speed_src === 'video' ? ' 영상 속도는 화각·높이·기울기 값이 맞아야 맞고, 지면점이 적거나 퍼짐이 크면 믿지 않는다.' : '');
+  $('planerror').textContent = [p.error, gpsError].filter(Boolean).join(' · ');
+  // 속도 줄은 계획을 켜지 않아도 보여준다 — 카메라 화각·높이를 맞출 때 보는 숫자다.
+  const kmh = (p.speed * 3.6).toFixed(0);
+  const src = p.speed_src === 'gps' ? `GPS ${p.speed} m/s (${kmh} km/h${p.speed_age != null ? ', ' + p.speed_age + '초 전' : ''})`
+    : p.speed_src === 'video' ? `영상 ${p.speed} m/s (${kmh} km/h · 지면점 ${p.speed_n}, 퍼짐 ±${p.speed_spread})`
+    : `입력 ${p.speed} m/s (${kmh} km/h)`;
+  if (p.id > 0) {
+    if (p.id !== lastPlanId) { lastPlanId = p.id; $('planreason').innerHTML = '<b>판단</b> ' + (p.reasoning || '—'); }
+    $('planmeta').textContent = `#${p.id} · ${PLAN_STATUS[p.status] || p.status} · 5초 ${p.distance} m · 후보 퍼짐 ${p.spread} m · ${src} · 지연 ${p.latency}초`;
+  } else {
+    $('planmeta').textContent = `${PLAN_STATUS[p.status] || p.status} · ${src}`;
+  }
+}
+
 function renderBev(b) {
   lastBev = b;
   $('bevstatus').textContent = '· ' + (b.status === 'ready' && !b.enabled ? '일시정지' : BEV_STATUS[b.status] || b.status);
@@ -270,7 +489,8 @@ function renderBev(b) {
     if (b.occ_img) $('occ').src = '/occ.png?v=' + b.id; else $('occ').removeAttribute('src');
     const objs = Object.entries(b.objects || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
     const occ = b.occ_cells == null ? '점유 —' : `점유 ${b.occ_cells}셀`;
-    $('bevmeta').textContent = `#${b.id} · 상자 ${b.boxes}${objs ? ' (' + objs + ')' : ''} · ${occ} · 지연 ${b.latency}초`;
+    const ncam = (b.cams || ['front']).length;
+    $('bevmeta').textContent = `#${b.id} · 카메라 ${ncam}대 · 상자 ${b.boxes}${objs ? ' (' + objs + ')' : ''} · ${occ} · 지연 ${b.latency}초`;
   }
 }
 
@@ -306,6 +526,8 @@ async function refresh() {
   }
   if (s.live_frame_id !== lastLiveId) { lastLiveId = s.live_frame_id; $('live').src = '/frame.jpg?which=live&v=' + s.live_frame_id; }
   if (s.bev) renderBev(s.bev);
+  if (s.plan) renderPlan(s.plan, s.aux, s.source_name);
+  renderViews(s);
 }
 setInterval(refresh, 500); refresh();
 </script>

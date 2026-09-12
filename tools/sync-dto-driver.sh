@@ -4,7 +4,7 @@
 #   bash tools/sync-dto-driver.sh            # 개발본 mac-mps 의 최신 커밋
 #   bash tools/sync-dto-driver.sh eb2b93c    # 특정 커밋
 #
-# 복사하는 것: dto-driver/ 의 app.py · bev_worker.py · ui.html · make_app.sh · 아이콘
+# 복사하는 것: dto-driver/ 의 app.py · bev_worker.py · ui.html · make_app.sh · list_cameras.swift(카메라 목록, app.py 가 부른다) · 아이콘
 # 복사하지 않는 것 (배포판이 따로 가진 것): README.md · run.sh · install.sh
 #   · make_icon.py 는 저장소 밖의 자산을 읽어서 싣지 않는다 — 만들어진 아이콘 파일은 싣는다
 # 복사한 뒤 배포판만의 손질을 다시 입힌다:
@@ -19,14 +19,14 @@ SHA="$(git -C "$DEV" rev-parse --short "${1:-mac-mps}")"
 LAST="$(cat "$ROOT/dto-driver/.synced-from" 2>/dev/null || echo 0f78295)"
 
 git -C "$DEV" archive "$SHA" dto-driver/app.py dto-driver/bev_worker.py dto-driver/ui.html dto-driver/make_app.sh \
-    dto-driver/icon-1024.png dto-driver/icon.icns | tar -x -C "$ROOT"
+    dto-driver/list_cameras.swift dto-driver/icon-1024.png dto-driver/icon.icns | tar -x -C "$ROOT"
 
 /usr/bin/python3 - "$ROOT" <<'PY'
 import pathlib, sys
 d = pathlib.Path(sys.argv[1]) / "dto-driver"
 css = ("  .notice { padding:6px 18px; font-size:13px; font-weight:600; color:#3a2300; background:var(--warn); }\n")
 html = ('<div class="notice" id="safety-notice">연구·시연용입니다. 운전 판단에 쓰지 마세요 — '
-        '답과 3D 탑뷰는 틀릴 수 있고 몇 초 늦습니다. 운전 중에는 화면을 보지 마세요.</div>\n')
+        '답·3D 탑뷰·경로 계획은 틀릴 수 있고 몇 초 늦습니다. 운전 중에는 화면을 보지 마세요.</div>\n')
 ui = d / "ui.html"
 s = ui.read_text()
 if 'id="safety-notice"' not in s:
