@@ -170,7 +170,58 @@ def list_cameras(refresh: bool = False) -> list[dict]:
             # AVFoundation 조회가 안 될 때만: ffmpeg 목록에서 Desk View 를 빼고 번호를 매긴다
             cams.append({"index": cv_index, "name": name, "kind": "camera", "ffmpeg_index": int(m.group(1))})
             cv_index += 1
+    _last_cams[:] = cams
     return cams
+
+
+_last_cams: list = []     # 마지막 목록 — 번호로 uid·이름을 찾을 때 (다시 조회하면 0.9초)
+
+
+def camera_info(index) -> dict:
+    """번호 → 목록 항목(uid·이름). 마지막 목록에 없으면 다시 조회한다."""
+    for c in _last_cams or list_cameras():
+        if c.get("kind") == "camera" and str(c["index"]) == str(index):
+            return c
+    return {}
+
+
+def remember_camera(view: str, source) -> None:
+    """설정에 이 뷰(front·left·right)의 카메라를 uid·이름으로 남긴다 — 다음 실행 때 번호가 바뀌어도 같은 장치를 연다."""
+    if source is None or getattr(source, "kind", "") != "camera":
+        save_settings(**{view: None})
+        return
+    c = camera_info(source.arg)
+    save_settings(**{view: {"uid": c.get("uid", ""), "name": source.name}})
+
+
+def saved_camera_spec(view: str) -> str:
+    """설정에 남긴 카메라가 지금 목록에 있으면 'camera:N', 없으면 ''. uid 로 먼저, 없으면 이름으로."""
+    saved = load_settings().get(view)
+    if not saved:
+        return ""
+    cams = [c for c in list_cameras() if c.get("kind") == "camera"]
+    for key in ("uid", "name"):
+        want = saved.get(key)
+        if want:
+            for c in cams:
+                if c.get(key) == want:
+                    return f"camera:{c['index']}"
+    return ""
+
+
+def restore_aux(state: "State") -> None:
+    """설정에 남긴 좌전·우전 카메라를 다시 연다(3대 모드일 때). 실패는 화면 오류로만 남긴다."""
+    if state.cams != 3:
+        return
+    for view in ("left", "right"):
+        spec = saved_camera_spec(view)
+        if not spec or spec == state.source.spec:
+            continue
+        try:
+            state.set_aux(view, spec)
+        except Exception as exc:  # noqa: BLE001
+            with state.lock:
+                state.plan["error"] = f"{view}: {exc}"
 
 
 def resolve_source(spec: str) -> tuple[str, str]:
@@ -386,6 +437,7 @@ class State:
         self.running = True        # 정지/다시 시작 — False 면 카메라·모델·작업자를 내리고 웹 서버만 남는다
         self.last_spec = source.spec
         saved = load_settings()
+        self.cams = 3 if saved.get("cams") == 3 else 1     # 카메라 1대 / 3대 — 3대일 때만 좌전·우전이 있다. 화면의 스위치
         self.lang = saved.get("lang", args.lang) if saved.get("lang") in QUESTIONS else args.lang
         self.question = args.question or QUESTIONS[self.lang]
         # 답변 모델 정밀도: bf16(원본) ↔ 8bit(MLX 양자화, 정규화 가중치 복원본). 폴더가 없는 쪽은 화면에서 비활성.
@@ -454,7 +506,7 @@ class State:
                 "history": self.history[-20:], "cycles": self.cycles, "error": self.error or source.error,
                 "source": source.spec, "source_name": source.name, "live_frame_id": live_id, "live_fps": round(source.fps_measured, 1),
                 "live_age": round(time.time() - live_time, 1) if live_time else None, "run_dir": str(self.run_dir),
-                "bev": dict(self.bev), "lens_presets": LENS_PRESETS,
+                "bev": dict(self.bev), "lens_presets": LENS_PRESETS, "cams": self.cams,
                 "plan": dict(self.plan, speed_age=round(time.time() - self.plan_gps_t, 1) if self.plan_gps_t else None),
                 "aux": {v: ({"spec": src.spec, "name": src.name, "fps": round(src.fps_measured, 1),
                              "frame_id": src.frame_id, "error": src.error}
@@ -538,6 +590,7 @@ def start_app(state: "State"):
         if state.args.bev:
             state.bev.update(status="starting", error="")
     state.source = open_source(state.last_spec, state.args.start, state.args.width, main_thread=False)
+    restore_aux(state)
     # 답변 스레드는 이미 살아 있다(모델만 다시 올린다). 탑뷰 작업자 연결 스레드만 새로 띄운다.
     if state.args.bev:
         threading.Thread(target=bev_loop, args=(state, state.args.bev_port), daemon=True).start()
@@ -1009,7 +1062,11 @@ def make_handler(state: State, server_ref: dict):
         def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/":
-                self._send(200, ui_html, "text/html; charset=utf-8")
+                try:
+                    body = (HERE / "ui.html").read_bytes()     # 매 요청마다 읽는다 — 화면을 고치면 새로고침만으로 반영
+                except OSError:
+                    body = ui_html
+                self._send(200, body, "text/html; charset=utf-8")
             elif path == "/api/state":
                 self._json(state.snapshot())
             elif path == "/api/cameras":
@@ -1082,10 +1139,24 @@ def make_handler(state: State, server_ref: dict):
             if self.path == "/api/view-camera":
                 # 좌전·우전 카메라 배정 (빈 spec 이면 끈다). 경로 계획에만 쓰인다.
                 try:
-                    name = state.set_aux(str(data.get("view", "")), str(data.get("spec", "")))
-                    return self._json({"ok": True, "view": data.get("view"), "name": name})
+                    view = str(data.get("view", ""))
+                    name = state.set_aux(view, str(data.get("spec", "")))
+                    remember_camera(view, state.aux.get(view))
+                    return self._json({"ok": True, "view": view, "name": name})
                 except Exception as exc:  # noqa: BLE001
                     return self._json({"ok": False, "error": f"{exc}"})
+            if self.path == "/api/mode":
+                # 카메라 1대 / 3대. 1대로 바꾸면 보조 카메라를 뗀다 — 화면과 모델이 보는 것이 같아야 한다
+                cams = 3 if int(data.get("cams", 1)) == 3 else 1
+                state.cams = cams
+                save_settings(cams=cams)
+                if cams == 1:
+                    for view in ("left", "right"):
+                        try:
+                            state.set_aux(view, "")
+                        except Exception:  # noqa: BLE001
+                            pass
+                return self._json({"ok": True, "cams": cams})
             if self.path == "/api/probe":
                 # 진단: 지금 입력 말고 다른 카메라도 동시에 열리는지 (HTTP 스레드에서 바로 — 몇 초 걸린다)
                 return self._json(probe_camera(int(data.get("index", 0)), float(data.get("seconds", 3.0))))
@@ -1124,6 +1195,7 @@ def make_handler(state: State, server_ref: dict):
                     return self._json({"ok": True, "source": state.last_spec, "name": resolve_source(spec)[1]})
                 try:
                     name = state.switch_source(spec)
+                    remember_camera("front", state.source)
                     self._json({"ok": True, "source": state.source.spec, "name": name})
                 except Exception as exc:  # noqa: BLE001
                     self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -1195,9 +1267,14 @@ def main():
             print(f"[{c['index']}] {c['name']}")
         return
 
+    if args.source == "camera:auto":
+        spec = saved_camera_spec("front")   # 지난번에 고른 전방 카메라가 꽂혀 있으면 그것 (번호가 바뀌어도 uid 로 찾는다)
+        if spec:
+            args.source = spec
     source = open_source(args.source, args.start, args.width, main_thread=True)
     state = State(args, source)
     apply_camera_calib(state, source)      # 카메라면 저장된 보정값 또는 렌즈 기본값(아이폰 메인 1× 72° / 맥북 65°)
+    restore_aux(state)                     # 3대 모드면 좌전·우전도 지난번 것으로
     threading.Thread(target=inference_loop, args=(state, args.model), daemon=True).start()
     if args.bev:
         threading.Thread(target=bev_loop, args=(state, args.bev_port), daemon=True).start()

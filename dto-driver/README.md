@@ -36,7 +36,7 @@ bash dto-driver/install.sh
 
 ```bash
 bash dto-driver/run.sh                        # 카메라 자동: 아이폰이 보이면 아이폰, 아니면 맥북
-bash dto-driver/run.sh camera:1               # 번호로 (목록은 화면 상단 드롭다운)
+bash dto-driver/run.sh camera:1               # 번호로 (목록은 「카메라」 패널의 드롭다운)
 bash dto-driver/run.sh file:/path/clip.mov    # 동영상 파일
 bash dto-driver/run.sh camera:auto --no-bev   # 탑뷰·경로 계획 없이 답만
 ```
@@ -46,7 +46,7 @@ bash dto-driver/run.sh camera:auto --no-bev   # 탑뷰·경로 계획 없이 답
 답과 프레임은 `dto-driver/runs/<날짜-시각>/` 에 남는다 — `answers.jsonl` + `frame_*.jpg`, 탑뷰는 `bev.jsonl` + `bev_*.png`
 + `occ_*.png`(3D 점유 뷰를 볼 때만) + `map_*.png` + `cam_*.jpg`, 경로 계획은 `plan.jsonl`(판단 문장·궤적 50점·속도·명령).
 
-## 헤더의 두 스위치
+## 답변 패널의 두 스위치
 
 - **8비트 / 16비트** — 답변 모델 정밀도. 기본 설치는 8비트만 받아서 16비트 버튼은 꺼져 있다.
   16비트도 쓰려면 `bash dto-driver/install.sh --with-bf16` (+8.5GB) 로 받는다.
@@ -71,7 +71,7 @@ bash dto-driver/make_app.sh     # /Applications/DTO Driver.app 을 만든다 (ad
 ## 아이폰으로 (연속성 카메라)
 
 아이폰이 같은 Apple ID · Wi-Fi/블루투스 켜짐 · 근처에서 잠금 해제 상태면 카메라 목록에 "○○의 iPhone 카메라" 로 뜬다.
-기본값(`camera:auto`)이 그걸 고른다. 안 보이면 상단 **새로고침**.
+기본값(`camera:auto`)이 그걸 고른다. 안 보이면 「카메라」 패널의 **새로고침**.
 
 탑뷰의 거리와 상자 위치는 렌즈·설치 자세 근사값에 달렸다.
 
