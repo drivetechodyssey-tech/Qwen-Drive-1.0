@@ -241,6 +241,65 @@ python scripts/run_perception.py --vlm Qwen-Drive-1.0-4B --model Qwen-Drive-1.0-
 Against the demo ground truth the planned trajectories reach an ADE of 0.23–0.56 m, and
 75–100% of the predicted boxes lie within 2 m of a labelled object.
 
+## Running the perception head and planner on MLX
+
+`src/qwen_drive_perception_mlx/` and `src/qwen_drive_mlx/` are an [MLX](https://github.com/ml-explore/mlx)
+implementation of the perception head (view transform, BEV encoder, detection decoder, occupancy
+refiner, map decoder), of the VLM feature taps the head reads, and of the Planning Expert. They load
+the released checkpoints unchanged: the module tree and attribute names match the PyTorch classes, so
+the tensor keys are the same, and only the convolution weight layout is transposed to MLX's
+channel-last order at load time.
+
+The motivation is arithmetic, not tidiness. On an M5 Max the three 3D convolutions of the view
+transform (256 channels over a 16 x 200 x 200 voxel volume), which dominate a perception frame,
+take 1,584 ms under PyTorch MPS and 487 ms under MLX.
+
+```bash
+pip install "mlx>=0.31.2" "mlx-vlm==0.6.0"
+export PYTHONPATH=src
+```
+
+```python
+import mlx.core as mx
+from qwen_drive_perception_mlx import load_model, decode_boxes
+from qwen_drive_mlx import QwenDriveVLM, load_planner
+
+vlm = QwenDriveVLM("Qwen-Drive-1.0-4B-VLM-mlx-bf16")        # or the 8-bit conversion
+heads = load_model("Qwen-Drive-1.0-4B/perception", dtype=mx.bfloat16)
+planner = load_planner("Qwen-Drive-1.0-4B", "Qwen-Drive-1.0-4B/planner-rl")
+```
+
+`tools/mlx_port/` holds the scripts used to check the port: `capture_ref.py` and `capture_cpu.py`
+record per-stage PyTorch reference tensors, `compare_ref.py` walks the MLX stack against them,
+`test_ops.py` compares the replacement primitives (grid sampling, multi-scale deformable attention,
+voxel pooling, separable interpolation) against PyTorch on random inputs, and `eval_gt.py` /
+`eval_planning.py` score both implementations against the bundled demo ground truth.
+
+Measured on an M5 Max (64 GB), mlx 0.31.2, on the demo data:
+
+| | PyTorch MPS bf16 | MLX bf16 | MLX float32 | PyTorch CPU float32 |
+| --- | ---: | ---: | ---: | ---: |
+| Perception, per frame (6-8 cameras) | 4.46 s | **2.37 s** | 3.32 s | 21.9 s |
+| Detection recall / precision at 2 m | 0.677 / 0.597 | 0.672 / 0.581 | 0.683 / 0.636 | 0.683 / 0.636 |
+| Occupancy mIoU / map mIoU | 0.359 / 0.688 | 0.357 / 0.687 | 0.360 / 0.688 | 0.360 / 0.688 |
+
+| Planning, 4 demo scenes x 6 samples | PyTorch MPS bf16 | MLX bf16 | MLX, 8-bit VLM |
+| --- | ---: | ---: | ---: |
+| Direct planning, ADE | 0.383 m | 0.377 m | 0.376 m |
+| Reasoning planning, ADE | 0.382 m | 0.387 m | 0.380 m |
+| Wall time, direct / reasoning | 4.57 / 5.13 s | 2.12 / 3.64 s | 3.38 / 2.83 s |
+
+Two notes from the cross-checks:
+
+* MLX float32 reproduces PyTorch float32 on every metric above. On this machine, however, MLX runs
+  float32 matrix multiplies and convolutions at bfloat16 precision by default (relative error around
+  1e-3); `MLX_METAL_GPU_ARCH=apple9` restores exact float32 at roughly 15% lower throughput, and the
+  comparison scripts assume it. float16 overflows and is not usable.
+* The MPS spatial cross-attention output differs from the same computation on CPU by 1.2e-3 to
+  3.0e-3 relative, at every camera count from one to six, while the temporal self-attention in the
+  same block agrees to 2e-5. The MLX path matches CPU. The PyTorch reference tensors for the stage
+  comparison are therefore captured on CPU, not on MPS.
+
 ## Documentation
 
 | Doc | Contents |

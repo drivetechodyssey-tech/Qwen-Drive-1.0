@@ -224,12 +224,10 @@ class QwenDrivePerception(PreTrainedModel):
     # ---------------------------------------------------------------- public
 
     @torch.no_grad()
-    def infer(self, inputs: dict, img_metas: dict) -> dict:
-        """One perception forward: 3D boxes, occupancy and map segmentation.
+    def taps(self, inputs: dict, img_metas: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the VLM once and take out the two features the head consumes: ``(img_vit_feats [N, H, W, vit_dim], img_llm_feats [N, H/2, W/2, llm_dim])``.
 
-        ``inputs`` is the processor output (``input_ids``, ``pixel_values``,
-        ``image_grid_thw``); ``img_metas`` carries ``lidar2img``, ``lidar2ego``,
-        ``img_shape``, ``dataset_type`` and ``cam_order``.
+        Split out of the front of ``infer``. The MLX head (``qwen_drive_perception_mlx``) takes the same two as its input.
         """
         if self._vlm is None:
             raise RuntimeError("call attach(vlm, processor) before infer()")
@@ -254,6 +252,7 @@ class QwenDrivePerception(PreTrainedModel):
                 mm_token_type_ids=self._modality_ids(input_ids),
                 use_cache=False,
                 output_hidden_states=True,
+                logits_to_keep=1,   # the head only reads hidden states, so skip lm_head, which would score the 248k vocabulary for every token
             )
         finally:
             handle.remove()
@@ -276,6 +275,17 @@ class QwenDrivePerception(PreTrainedModel):
         llm_tokens = llm_tokens[-num_cams * tokens_per_img :]
         img_llm_feats = llm_tokens.view(num_cams, grid_h // 2, grid_w // 2, -1)
         img_vit_feats = torch.stack(vit_feats[-num_cams:], dim=0)
+        return img_vit_feats, img_llm_feats
+
+    @torch.no_grad()
+    def infer(self, inputs: dict, img_metas: dict) -> dict:
+        """One perception forward: 3D boxes, occupancy and map segmentation.
+
+        ``inputs`` is the processor output (``input_ids``, ``pixel_values``,
+        ``image_grid_thw``); ``img_metas`` carries ``lidar2img``, ``lidar2ego``,
+        ``img_shape``, ``dataset_type`` and ``cam_order``.
+        """
+        img_vit_feats, img_llm_feats = self.taps(inputs, img_metas)
 
         dtype = next(self.bev_modeling.parameters()).dtype
         outs = self.bev_modeling(
@@ -291,6 +301,6 @@ class QwenDrivePerception(PreTrainedModel):
             "boxes": det["boxes"],
             "scores": det["scores"],
             "labels": det["labels"],
-            "occ": occ[0].byte().cpu().numpy(),
+            "occ": occ[0].byte().cpu().numpy() if occ is not None else None,
             "map": seg[0].byte().cpu().numpy(),
         }
