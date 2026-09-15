@@ -18,6 +18,7 @@ from contextlib import nullcontext
 import json
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -617,7 +618,7 @@ def start_app(state: "State"):
     restore_aux(state)
     # 답변 스레드는 이미 살아 있다(모델만 다시 올린다). 탑뷰 작업자 연결 스레드만 새로 띄운다.
     if state.args.bev:
-        threading.Thread(target=bev_loop, args=(state, state.args.bev_port), daemon=True).start()
+        threading.Thread(target=bev_supervisor, args=(state, state.args.bev_port), daemon=True).start()
         threading.Thread(target=plan_loop, args=(state, state.args.bev_port), daemon=True).start()
 
 
@@ -781,6 +782,72 @@ class TurnLock:
 
 
 # ----------------------------------------------------------------------------- 3D 맵 (BEV) 작업자 연결
+def free_bev_port(port: int) -> bool:
+    """남아 있는 옛 작업자가 포트를 잡고 있으면 걷어낸다.
+
+    앱을 kill 로 내리거나 강제 종료하면 자식 작업자가 고아로 남아 이 포트를 계속 잡는다. 그러면 새
+    작업자가 server_bind 에서 「Address already in use」 로 죽고, 앱은 멀쩡한데 탑뷰만 조용히
+    사라진다 (2026-09-14·15 두 번). 우리 bev_worker.py 인 것만 내린다 — 남의 포트는 안 건드린다.
+    """
+    def holders() -> list[int]:
+        try:
+            out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                                 capture_output=True, text=True, timeout=5).stdout.split()
+            return [int(x) for x in out]
+        except Exception:  # noqa: BLE001 — lsof 가 없거나 느리면 그냥 진행한다
+            return []
+
+    for pid in holders():
+        try:
+            cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except Exception:  # noqa: BLE001
+            continue
+        if "bev_worker.py" not in cmd:
+            print(f"  포트 {port} 를 남이 쓰고 있다 (pid {pid}) — 건드리지 않는다", flush=True)
+            continue
+        print(f"  옛 작업자(pid {pid}) 가 포트 {port} 를 잡고 있어 내린다", flush=True)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+    for _ in range(20):                     # 소켓이 풀릴 때까지 최대 10초
+        if not holders():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def bev_supervisor(state: State, port: int):
+    """작업자가 죽으면 다시 띄운다.
+
+    작업자는 앱과 다른 프로세스(다른 .venv, PyTorch/MLX)라 혼자 죽을 수 있다. 예전에는 한 번 죽으면
+    앱을 통째로 다시 켜는 수밖에 없었는데, 주행 중에 제일 하기 싫은 일이 그것이다.
+    """
+    fails = 0
+    while state.running and not state.quitting:
+        started = time.time()
+        bev_loop(state, port)
+        if state.quitting or not state.running:
+            return
+        # 30초 넘게 살았으면 「잘 돌던 것이 죽은 것」 — 곧바로 다시 띄운다. 뜨자마자 죽으면 간격을 벌린다
+        fails = 1 if time.time() - started > 30 else fails + 1
+        if fails > 5:
+            with state.lock:
+                state.bev.update(status="error", error=(state.bev.get("error") or "")
+                                 + " · 다섯 번 다시 띄워도 안 돼 멈춘다 (앱을 다시 켠다)")
+            print("탑뷰 작업자를 다섯 번 다시 띄워도 안 된다 — 멈춘다", flush=True)
+            return
+        wait = min(2 ** fails, 30)
+        with state.lock:
+            state.bev.update(status="starting", error=f"작업자가 멈췄다 — {wait}초 뒤 다시 띄운다 ({fails}번째)")
+        print(f"탑뷰 작업자가 멈췄다 — {wait}초 뒤 다시 띄운다 ({fails}번째)", flush=True)
+        for _ in range(wait * 2):
+            if state.quitting or not state.running:
+                return
+            time.sleep(0.5)
+
+
 def bev_loop(state: State, port: int):
     """`.venv` 의 bev_worker.py 를 자식 프로세스로 띄우고, 새 프레임을 보내 탑뷰 PNG 를 받아온다."""
     venv_python = HERE.parent / ".venv" / "bin" / "python"
@@ -788,6 +855,7 @@ def bev_loop(state: State, port: int):
         with state.lock:
             state.bev.update(status="error", error=f"{venv_python} 가 없다 — 인식 헤드용 .venv 를 먼저 만든다 (README)")
         return
+    free_bev_port(port)        # 고아가 잡고 있으면 걷어낸다 — 안 그러면 새 작업자가 bind 에서 죽는다
     proc = subprocess.Popen([str(venv_python), str(HERE / "bev_worker.py"), "--port", str(port)], cwd=HERE.parent,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     state.bev_proc = proc
@@ -1338,7 +1406,7 @@ def main():
     restore_aux(state)                     # 3대 모드면 좌전·우전도 지난번 것으로
     threading.Thread(target=inference_loop, args=(state, args.model), daemon=True).start()
     if args.bev:
-        threading.Thread(target=bev_loop, args=(state, args.bev_port), daemon=True).start()
+        threading.Thread(target=bev_supervisor, args=(state, args.bev_port), daemon=True).start()
         threading.Thread(target=plan_loop, args=(state, args.bev_port), daemon=True).start()
     threading.Thread(target=speed_loop, args=(state,), daemon=True).start()   # CPU 만 쓴다 — 탑뷰를 꺼도 돈다
     threading.Thread(target=camera_watchdog, args=(state,), daemon=True).start()
@@ -1346,6 +1414,9 @@ def main():
     server = QuietHTTPServer(("127.0.0.1", args.port), make_handler(state, server_ref))
     server_ref["server"] = server
     print(f"DTO Driver — http://127.0.0.1:{args.port}  (입력 {source.name} [{source.spec}], 3D 맵 {'켜짐' if args.bev else '꺼짐'}, 기록 {state.run_dir})", flush=True)
+    # kill(SIGTERM) 로 내려도 작업자를 같이 내린다. 핸들러가 없으면 파이썬은 그 자리에서 죽고
+    # finally 도 안 돌아, 자식 작업자만 살아남아 포트를 잡는다 — 그게 다음 실행의 탑뷰를 죽였다.
+    signal.signal(signal.SIGTERM, lambda *_: shutdown(state))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
