@@ -32,7 +32,7 @@ git -C "$DEV" archive "$SHA" src/qwen_drive_mlx src/qwen_drive_perception_mlx | 
 git -C "$DEV" archive "$SHA" src/qwen_drive_perception/modeling_perception.py | tar -x -C "$ROOT"
 
 /usr/bin/python3 - "$ROOT" <<'PY'
-import pathlib, sys
+import pathlib, re, sys
 d = pathlib.Path(sys.argv[1]) / "dto-driver"
 css = ("  .notice { padding:6px 18px; font-size:13px; font-weight:600; color:#3a2300; background:var(--warn); }\n")
 html = ('<div class="notice" id="safety-notice">연구·시연용입니다. 운전 판단에 쓰지 마세요 — '
@@ -56,6 +56,8 @@ REPL = {
     'str(Path.home() / "Projects/qwen-drive-release/hf/Qwen-Drive-1.0-4B-VLM-mlx-8bit")': 'str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-8bit")',
     'str(Path.home() / "Projects/qwen-drive-release/hf/Qwen-Drive-1.0-4B-VLM-mlx-4bit")': 'str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-4bit")',
     '(기본 Qwen-Drive-VLM-hf)': '(기본 Qwen-Drive-1.0-4B-VLM-mlx-bf16)',   # --vlm16 도움말
+    # OSM(Nominatim) 은 연락처 있는 User-Agent 를 요구한다. 개발본은 내 메일을 넣었지만 공개판에서 그대로 두면
+    # 남의 요청이 전부 내 메일로 찍힌다 — 저장소 주소로 바꾼다 (9/20 한 번 새어 나갔다)
     '기본 qwen-drive-release/hf/…-mlx-8bit': '기본 Qwen-Drive-1.0-4B-VLM-mlx-8bit',
     '기본 qwen-drive-release/hf/…-mlx-4bit': '기본 Qwen-Drive-1.0-4B-VLM-mlx-4bit',
     '앱과 같은 Qwen-Drive-VLM-hf / 8bit 변환본': '앱과 같은 Qwen-Drive-1.0-4B-VLM-mlx-bf16 / 8bit 변환본',
@@ -68,6 +70,8 @@ for name in ("app.py", "bev_worker.py", "make_app.sh", "alpamayo_worker.py", "al
     t2 = t
     for a, b in REPL.items():
         t2 = t2.replace(a, b)
+    # OSM User-Agent 의 연락처 칸 — 개발본엔 개인 메일이 있다. 공개판은 저장소 주소로 (메일을 이 파일에 적지 않으려고 정규식)
+    t2 = re.sub(r"\(personal driving tool; [^)]*\)", "(+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)", t2)
     if t2 != t:
         p.write_text(t2)
         print(f"{name}: 개발 환경 이름을 배포판 것으로")
@@ -77,6 +81,9 @@ for name in ("app.py", "bev_worker.py", "make_app.sh", "ui.html", "alpamayo_work
     for bad in ("qwen-drive-release", "Qwen-Drive-VLM-hf", "/Users/", "mlx-env"):
         if bad in t:
             print(f"⚠ {name}: 개발 기계 흔적 '{bad}' 가 남았다 — 손으로 확인")
+    for m in re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", t):
+        if not m.endswith(("noreply.github.com",)):
+            print(f"⚠ {name}: 메일 주소가 들어 있다 — {m}")
     # Path.home() 은 흔적일 수도, 문서화해야 할 전제(예: ~/Projects/alpamayo-mac)일 수도 있다.
     # 9/20 에 이걸 검사에서 뺐다가 Alpamayo 경로가 말없이 새어 나갔다 — 막지는 말고 매번 눈에 띄게 한다.
     for i, line in enumerate(t.splitlines(), 1):

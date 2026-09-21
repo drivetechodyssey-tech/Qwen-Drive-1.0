@@ -266,7 +266,7 @@ def apply_camera_calib(state: "State", source) -> None:
 # 둘 다 인터넷이 있어야 한다 — 경로를 한 번 받아두면 그 뒤 안내는 오프라인에서도 돈다.
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_URL = "https://router.project-osrm.org/route/v1/driving/"
-NET_UA = "DTO-Driver/1.0 (personal driving tool; drivetechodyssey@gmail.com)"
+NET_UA = "DTO-Driver/1.0 (+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)"
 
 # OSRM 의 회전 표현 → 한국어. modifier 가 좌·우를 가르고, type 이 무슨 동작인지 말한다.
 TURN_KO = {"left": "좌회전", "slight left": "왼쪽", "sharp left": "급좌회전",
@@ -402,7 +402,7 @@ def fetch_tile(z: int, x: int, y: int) -> bytes:
         return p.read_bytes()
     req = urllib.request.Request(
         TILE_URL.format(z=z, x=x, y=y),
-        headers={"User-Agent": "DTO-Driver/1.0 (personal driving tool; drivetechodyssey@gmail.com)"})
+        headers={"User-Agent": "DTO-Driver/1.0 (+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)"})
     with urllib.request.urlopen(req, timeout=5) as resp:
         body = resp.read()
     p.parent.mkdir(parents=True, exist_ok=True)
