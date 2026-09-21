@@ -15,10 +15,18 @@
          "boxes": N, "objects": {...}, "occ_cells": 복셀 수|null, "latency": s, "frame_size": [w, h]}
       view = 화면이 보고 있는 그림(bev|occ|map|cam). occ=0 이거나 view 가 map/cam 이면 점유 가지(3D U-Net)를 건너뛴다 — 빠른 경로.
     POST /plan   (본문: JSON {"views": {"front": [JPEG b64 4장, 오래된 것부터 0.5초 간격], "left": [...]|null, "right": [...]|null},
-                              "speed": m/s, "nav": 0직진|1좌|2우, "samples": 6, "reasoning": true})
+                              "speed": m/s, "nav": 0직진|1좌|2우, "samples": 6, "reasoning": true,
+                              선택: "history": [16×[x,y,yaw]], "history_velocity": [16×[vx,vy]],
+                                    "history_acceleration": [16×[ax,ay]], "ego_acceleration": [ax,ay]
+                              — 앱이 RaceBox 로 잰 지난 1.5초 자차 이력. 없으면 등속 직진으로 채운다})
       → {"trajectories": [[x, y, heading] × 50] × samples,  # 10 Hz 로 5초, 자차 좌표계
          "reasoning": 판단 한 문장(영어), "distance": 5초 이동 m, "spread": 후보 끝점 퍼짐 m, "latency": s}
-      계획은 다음 /infer 의 탑뷰 그림에 겹쳐 그려진다 (오래되면 흐려진다).
+      계획은 다음 /infer 의 탑뷰 그림에 겹쳐 그려진다. 흐리기 기준은 `지금`이 아니라 그 그림이 찍힌
+      시각(/infer 본문의 frame_t)이다 — 파이프라인이 느리면 그림도 그만큼 옛것이라, 벽시계로 재면
+      같은 시각의 계획을 낡았다고 지운다.
+    POST /overlay  (본문: /plan 응답의 {"trajectories": …, "nav": …})
+      **다른 프로세스가 그린 궤적**을 받아 같은 자리에 겹친다. Alpamayo 를 플래너로 고르면 궤적은
+      alpamayo_worker(다른 포트)에서 나오는데 그리는 코드는 여기뿐이라, 앱이 이 길로 넘겨 준다.
     GET  /health → {"status": "ready"}
 
 경로 계획은 카메라 3방향을 요구하는데 여기 있는 건 한 대라 좌·우전 뷰에 같은 전방 화면을 넣는다 —
@@ -47,6 +55,39 @@ matplotlib.use("Agg")   # 자식 프로세스라 창을 못 띄운다 — 화면
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+
+# MLX 버퍼 캐시 한도(GB). --mlx-cache-gb 로 바꾼다. 0 이면 한도 없음(= MLX 기본, 53GB 까지 붙든다).
+CACHE_LIMIT_GB = 4
+
+
+class MlxRunner:
+    """MLX 일은 죽지 않는 스레드 하나에서만 한다.
+
+    ThreadingHTTPServer 는 요청마다 스레드를 만들고 버리는데, MLX 를 쓴 스레드가 끝나면 프로세스가 세그폴트로 죽는다
+    (exit 139, 로그 없음). 모델 로드부터 추론까지 전부 이 스레드에 맡기고, 부른 쪽은 결과를 기다린다.
+    """
+
+    def __init__(self):
+        import queue
+        self._q: "queue.Queue" = queue.Queue()
+        threading.Thread(target=self._loop, daemon=True, name="mlx").start()
+
+    def _loop(self):
+        while True:
+            fn, args, done, box = self._q.get()
+            try:
+                box["result"] = fn(*args)
+            except BaseException as exc:  # noqa: BLE001
+                box["error"] = exc
+            done.set()
+
+    def call(self, fn, *args):
+        done, box = threading.Event(), {}
+        self._q.put((fn, args, done, box))
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
 
 # nuScenes 전방 카메라의 자세 (data/demo 의 calib.npz 에서 가져오되, 없으면 아래 반올림값)
 _R_FRONT = np.array([[1.0, -0.009, -0.011], [0.011, 0.054, 0.998], [-0.009, -0.998, 0.054]])
@@ -134,46 +175,193 @@ class LiveFrame:
 
 
 class Worker:
-    def __init__(self, model_dir: Path, device: str):
+    def __init__(self, model_dir: Path, device: str, backend: str = "mlx", heads_dtype: str = "bfloat16",
+                 vlm: str = "mlx-bf16", vlm16: str | None = None, vlm8: str | None = None, vlm4: str | None = None):
+        """``backend``: 인식 헤드를 ``mlx``(기본, 3D 합성곱이 torch MPS 의 1/3 시간) 또는 ``torch`` 로.
+        ``vlm``: VLM(탭·추론 문장·플래너 캐시)을 ``mlx-bf16``(기본)·``mlx-8bit``·``torch`` 중 무엇으로. mlx 면 torch VLM 은 안 올리고
+        플래너도 MLX 판을 쓴다. ``vlm16``/``vlm8`` 은 mlx-vlm 폴더(기본: 앱과 같은 Qwen-Drive-1.0-4B-VLM-mlx-bf16 / 8bit 변환본).
+        ``heads_dtype``: MLX 헤드의 정밀도. float32 는 MLX_METAL_GPU_ARCH=apple9 를 같이 줘야 진짜 fp32 다(M5 기본 경로는 bf16 정밀도)."""
         import torch
         from transformers import AutoTokenizer
 
-        from qwen_drive import QwenDriveForPlanning
+        from qwen_drive import QwenDriveConfig, QwenDriveProcessor
         from qwen_drive_perception import QwenDrivePerception, configuration_perception as C, geometry
         from qwen_drive_perception.dataset import PerceptionProcessor
 
         self.torch, self.C, self.geometry, self.device = torch, C, geometry, device
-        # 플래너(1.04B, 2.1GB)는 같은 VLM 위에 얹히는 머리다 — 폴더가 있으면 들고 있다가 /plan 에서 쓴다.
-        planner_dir = model_dir / "planner-rl"
-        holder = QwenDriveForPlanning.from_pretrained(
-            str(model_dir), planner=str(planner_dir) if planner_dir.is_dir() else None,
-            dtype=torch.bfloat16, attn_implementation="sdpa")
-        vlm = holder.vlm
-        if planner_dir.is_dir():
-            holder.planning_expert.to(device)
-            self.planner = holder
-        else:
-            del holder.planning_expert
-            self.planner = None
+        self.backend, self.vlm_backend = backend, vlm
         self.last_plan = None          # 마지막 경로 계획 — 탑뷰에 겹쳐 그린다
-        self.model = QwenDrivePerception.from_pretrained(str(model_dir / "perception"), dtype=torch.bfloat16).to(device).eval()
-        self.processor = PerceptionProcessor(AutoTokenizer.from_pretrained(str(model_dir)))
-        self.model.attach(vlm.to(device), self.processor)
-        self.transformer = self.model.bev_modeling.head.transformer   # skip_occ 플래그를 여기 꽂는다
-        # 카메라 한 대는 복셀 볼륨의 전방 부채꼴만 채운다 — 3D 합성곱을 그 둘레에만 돌린다(결과는 전체 계산과 같다, view_transform 참고)
-        self.model.bev_modeling.view_trans.crop_frustum = True
         self.lock = threading.Lock()
+        planner_dir = model_dir / "planner-rl"
+        self.has_planner = planner_dir.is_dir()
+        tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+        self.processor = PerceptionProcessor(tokenizer)
+        self.plan_cfg = QwenDriveConfig.from_pretrained(str(model_dir))
+        self.plan_processor = QwenDriveProcessor(tokenizer, self.plan_cfg)
+        self.planner = None
+        self.model = None
+        self.transformer = None
+        if vlm == "torch":
+            from qwen_drive import QwenDriveForPlanning
+            # 플래너(1.04B, 2.1GB)는 같은 VLM 위에 얹히는 머리다 — 폴더가 있으면 들고 있다가 /plan 에서 쓴다.
+            holder = QwenDriveForPlanning.from_pretrained(
+                str(model_dir), planner=str(planner_dir) if self.has_planner else None,
+                dtype=torch.bfloat16, attn_implementation="sdpa")
+            torch_vlm = holder.vlm
+            if self.has_planner:
+                holder.planning_expert.to(device)
+                self.planner = holder
+            else:
+                del holder.planning_expert
+            self.model = QwenDrivePerception.from_pretrained(str(model_dir / "perception"), dtype=torch.bfloat16).eval()
+            if backend == "torch":
+                self.model.to(device)
+            # backend mlx 면 torch 헤드는 안 쓴다(CPU 에 그대로 둔다) — VLM 탭(taps)만 빌린다
+            self.model.attach(torch_vlm.to(device), self.processor)
+            self.transformer = self.model.bev_modeling.head.transformer   # skip_occ 플래그를 여기 꽂는다
+            # 카메라 한 대는 복셀 볼륨의 전방 부채꼴만 채운다 — 3D 합성곱을 그 둘레에만 돌린다(결과는 전체 계산과 같다, view_transform 참고)
+            self.model.bev_modeling.view_trans.crop_frustum = True
+        elif backend != "mlx":
+            raise ValueError("--vlm mlx-* 는 --backend mlx 와 함께 써야 한다")
+        default = {"mlx-bf16": str(ROOT / "Qwen-Drive-1.0-4B-VLM-mlx-bf16"),
+                   "mlx-8bit": str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-8bit"),
+                   "mlx-4bit": str(HERE.parent / "Qwen-Drive-1.0-4B-VLM-mlx-4bit")}
+        given = {"mlx-bf16": vlm16, "mlx-8bit": vlm8, "mlx-4bit": vlm4}
+        self.vlm_paths = {k: (given[k] or default[k]) for k in default}      # 화면의 16/8/4비트 스위치가 고를 폴더
+        self.vlm_variant = vlm
+        if backend == "mlx":
+            self.mlx = MlxRunner()
+            vlm_path = self.vlm_paths[vlm] if vlm != "torch" else None
+            (self.mlx_model, self.mlx_dtype, self.mlx_vlm, self.mlx_planner) = self.mlx.call(
+                self._load_mlx, model_dir, heads_dtype, vlm_path, planner_dir if self.has_planner else None)
 
-    def infer(self, cams: list[dict], thr: float, view: str = "bev", occ: bool = True) -> dict:
+    def vlm_variants(self) -> dict:
+        return {k: Path(v).exists() for k, v in self.vlm_paths.items()}
+
+    def set_vlm(self, variant: str) -> float:
+        """MLX VLM 을 다른 정밀도로 갈아 끼운다(1~2초). 플래너·헤드는 그대로. 추론·계획은 lock 으로 기다린다."""
+        if self.vlm_backend == "torch":
+            raise RuntimeError("작업자가 torch VLM 으로 떠 있다 — 정밀도 전환은 MLX VLM 에서만")
+        if variant not in self.vlm_paths:
+            raise ValueError(f"모르는 정밀도 {variant}")
+        if not Path(self.vlm_paths[variant]).exists():
+            raise FileNotFoundError(f"모델 폴더가 없다: {self.vlm_paths[variant]}")
+        if variant == self.vlm_variant:
+            return 0.0
+        with self.lock:
+            t0 = time.perf_counter()
+            self.mlx_vlm = self.mlx.call(self._reload_vlm, self.vlm_paths[variant])
+            self.vlm_variant = variant
+            return round(time.perf_counter() - t0, 2)
+
+    def _reload_vlm(self, path: str):
+        import mlx.core as mx
+        from qwen_drive_mlx import QwenDriveVLM
+        self.mlx_vlm = None                    # 옛 가중치를 먼저 놓아야 두 벌이 겹치지 않는다
+        mx.clear_cache()
+        return QwenDriveVLM(path)
+
+    @staticmethod
+    def mem() -> dict:
+        """MLX 가 지금 쥐고 있는 GPU 메모리(GB). active = 살아 있는 텐서, cache = 놓았지만 안 돌려준 것."""
+        import mlx.core as mx
+        g = 1 << 30
+        return {"active": round(mx.get_active_memory() / g, 2), "cache": round(mx.get_cache_memory() / g, 2),
+                "peak": round(mx.get_peak_memory() / g, 2)}
+
+    @staticmethod
+    def _load_mlx(model_dir: Path, heads_dtype: str, vlm_path: str | None, planner_dir: Path | None):
+        """MLX 스레드에서 한 번: 인식 헤드(+ VLM, + 플래너)."""
+        import mlx.core as mx
+        # MLX 는 놓은 버퍼를 OS 에 안 돌려주고 자기 캐시에 쌓아 둔다. 한도를 안 주면 그 한도가 「기계가
+        # 권하는 최대 작업집합」(64GB 기계에서 53GB) 이라, 점유 격자 한 번 돌린 뒤 이 프로세스 혼자
+        # 53GB 를 쥔 채로 산다. 그러면 같은 기계의 앱(VQA 모델)·다른 모델이 스왑으로 밀려
+        # 탑뷰가 0.8초에서 16~32초가 된다 (2026-09-20 실측). 재사용 이득은 몇 GB 면 충분하다.
+        if CACHE_LIMIT_GB:
+            mx.set_cache_limit(CACHE_LIMIT_GB << 30)
+        from qwen_drive_perception_mlx import load_model
+        model = load_model(model_dir / "perception", dtype=getattr(mx, heads_dtype))
+        model.view_trans.crop_frustum = True
+        vlm = planner = None
+        if vlm_path is not None:
+            from qwen_drive_mlx import QwenDriveVLM, load_planner
+            vlm = QwenDriveVLM(vlm_path)
+            if planner_dir is not None:
+                planner = load_planner(model_dir, planner_dir)
+        return model, getattr(mx, heads_dtype), vlm, planner
+
+    def _taps_and_infer_mlx(self, inputs: dict, metas: dict, want_occ: bool) -> dict:
+        """MLX 스레드에서: MLX VLM 으로 탭을 뽑고 바로 MLX 헤드로."""
+        vit, llm = self.mlx_vlm.perception_taps(inputs["input_ids"], inputs["pixel_values"], inputs["image_grid_thw"], len(metas["cam_order"]))
+        return self._infer_mlx(vit, llm, metas, want_occ)
+
+    def _plan_mlx(self, inputs: dict, num_samples: int, reasoning: bool, seed: int) -> tuple[np.ndarray, str]:
+        """MLX 스레드에서: 프롬프트 읽기 → (추론 문장) → 장면 캐시 → MLX 플래너. torch ``plan_from_inputs`` 와 같은 절차."""
+        import mlx.core as mx
+        from qwen_drive.modeling_qwen_drive import _strip_thinking
+        from qwen_drive_mlx import denormalize_trajectory, normalize_history
+        cfg, pp, vlm, planner = self.plan_cfg, self.plan_processor, self.mlx_vlm, self.mlx_planner
+        pre = vlm.prefill(inputs["input_ids"], inputs["pixel_values"], inputs["image_grid_thw"], want_logits=reasoning)
+        text, extra = "", 0
+        if reasoning:
+            terminators = [pp.im_end_id, cfg.vlm_config.text_config.eos_token_id]
+            closing = [pp.im_end_id] + pp.newline_ids
+            content = vlm.generate_closed_turn(pre, terminators, closing, cfg.max_reasoning_tokens, cfg.min_reasoning_tokens or 0)
+            text = _strip_thinking(pp.tokenizer.decode(content, skip_special_tokens=True))
+            extra = len(content) + len(closing)
+        scene_cache = vlm.scene_cache(pre["cache"])
+        anchor = vlm.anchor(pre, extra)
+        scale = np.asarray(cfg.trajectory_scale, np.float32)
+        n = num_samples
+        tile = lambda a: np.repeat(np.asarray(a), n, axis=0)
+        rng = [np.random.RandomState(seed + k) for k in range(n)]
+        noise = cfg.noise_init_std * np.stack([r.randn(cfg.num_future_points, cfg.trajectory_point_dim) for r in rng]).astype(np.float32)
+        normalized = planner.sample(
+            scene_cache=scene_cache, position_anchor=mx.array(np.repeat(anchor, n, axis=1)),
+            history=mx.array(tile(normalize_history(inputs["history"], scale))),
+            history_velocity=mx.array(tile(inputs["history_velocity"].astype(np.float32))),
+            history_acceleration=mx.array(tile(inputs["history_acceleration"].astype(np.float32))),
+            nav_command=mx.array(tile(inputs["nav_command"])), ego_status=mx.array(tile(inputs["ego_status"].astype(np.float32))),
+            noise=mx.array(noise), num_steps=cfg.num_inference_steps, min_one_minus_t=cfg.min_one_minus_t)
+        return denormalize_trajectory(np.array(normalized), scale), text
+
+    def _infer_mlx(self, vit, llm, metas: dict, want_occ: bool) -> dict:
+        """MLX 스레드에서 돈다. torch ``infer`` 와 같은 모양의 결과(boxes·scores·labels·occ·map)를 돌려준다."""
+        import mlx.core as mx
+        from qwen_drive_perception_mlx import decode_boxes
+        model = self.mlx_model
+        model.head.transformer.skip_occ = not want_occ
+        outs = model(mx.array(vit).astype(self.mlx_dtype), mx.array(llm).astype(self.mlx_dtype), metas)
+        cls, box, seg = outs["all_cls_scores"].astype(mx.float32), outs["all_bbox_preds"].astype(mx.float32), outs["seg_preds"]
+        occ = mx.argmax(outs["occ_pred"], axis=-1).astype(mx.uint8) if outs["occ_pred"] is not None else None
+        seg = mx.argmax(seg, axis=-1).astype(mx.uint8)
+        mx.eval(cls, box, seg, *( [occ] if occ is not None else [] ))
+        head = model.head
+        lidar2ego = np.asarray(metas["lidar2ego"], np.float32)
+        det = decode_boxes(np.array(cls), np.array(box), head.pc_range, head.post_center_range,
+                           (lidar2ego[0] if lidar2ego.ndim == 3 else lidar2ego) if metas.get("box_coord_system") == "ego" else None)
+        return {"boxes": det["boxes"], "scores": det["scores"], "labels": det["labels"],
+                "occ": np.array(occ)[0] if occ is not None else None, "map": np.array(seg)[0]}
+
+    def infer(self, cams: list[dict], thr: float, view: str = "bev", occ: bool = True,
+              frame_t: float | None = None) -> dict:
         """``cams`` 는 LiveFrame 이 받는 그대로 — 전방이 첫 번째. 여러 대면 탑뷰가 그만큼 넓게 채워진다."""
         t0 = time.perf_counter()
         frame = LiveFrame(cams)
         fov, forward = cams[0]["fov"], cams[0]["forward"]       # 화각선·거리 눈금은 전방 기준으로 그린다
         want_occ = occ and view in ("bev", "occ")          # 탑뷰의 점유층·3D 점유에만 점유가 필요하다
         with self.lock, self.torch.no_grad():
-            self.transformer.skip_occ = not want_occ
-            inputs, metas = self.processor(frame, device=self.device)
-            result = self.model.infer(inputs, metas)
+            if self.vlm_backend != "torch":
+                inputs, metas = self.processor(frame, device="cpu")
+                result = self.mlx.call(self._taps_and_infer_mlx, {k: v.numpy() for k, v in inputs.items()}, metas, want_occ)
+            else:
+                self.transformer.skip_occ = not want_occ
+                inputs, metas = self.processor(frame, device=self.device)
+                if self.backend == "mlx":
+                    vit, llm = self.model.taps(inputs, metas)
+                    result = self.mlx.call(self._infer_mlx, vit.float().cpu().numpy(), llm.float().cpu().numpy(), metas, want_occ)
+                else:
+                    result = self.model.infer(inputs, metas)
         keep = result["scores"] > thr
         boxes_lidar = result["boxes"][keep]                # 카메라 투영은 라이다 좌표 그대로
         boxes = boxes_lidar
@@ -181,9 +369,11 @@ class Worker:
             boxes = self.geometry.lidar_to_ego_boxes(self.torch.as_tensor(boxes), self.torch.as_tensor(frame.lidar2ego)).numpy()
         labels = result["labels"][keep]
         occ_grid = result["occ"]                           # 건너뛰었으면 None
-        png = render_bev(self.C, self.geometry, occ_grid, result["map"], boxes, labels, fov, forward, plan=self.last_plan)
+        png = render_bev(self.C, self.geometry, occ_grid, result["map"], boxes, labels, fov, forward,
+                         plan=self.last_plan, frame_t=frame_t)
         map_png = render_map(self.C, result["map"], fov, forward)
-        cam_jpg = render_cam(self.C, self.geometry, frame, boxes_lidar, labels)
+        cam_jpg = render_cam(self.C, self.geometry, frame, boxes_lidar, labels,
+                             plan=self.last_plan, frame_t=frame_t)
         names = self.C.DET_CLASS_NAMES
         objects: dict[str, int] = {}
         for lab in labels:
@@ -202,7 +392,8 @@ class Worker:
 
 
     def plan(self, views: dict, speed: float, nav: int, num_samples: int = 6, reasoning: bool = True,
-             seed: int = 0) -> dict:
+             seed: int = 0, history=None, history_velocity=None, history_acceleration=None,
+             ego_acceleration=None) -> dict:
         """전방·좌전·우전 프레임 4장씩(오래된 것부터, 0.5초 간격)으로 5초 앞 궤적을 그린다.
 
         ``views`` 는 {"front": [4장], "left": [4장]|None, "right": [4장]|None}.
@@ -214,18 +405,33 @@ class Worker:
             반대쪽만 있음:        좌회전 1.34(우전) · 우회전 2.78(좌전) — 거의 회복이 없다
 
         회전에서도 판단 문장은 그럴듯하게 나온다(없는 상황을 설명한다) — 글만 보면 속는다.
-        자차 히스토리는 속도 하나로 '등속 직진' 을 가정해 채운다. 실제 조향·가감속은 안 들어간다.
+        자차 히스토리는 앱이 ``history``(RaceBox 실측, 현재 자차 좌표계 16점)를 주면 그걸 쓰고,
+        없으면 속도 하나로 '등속 직진' 을 가정해 채운다 — 그 경우 실제 조향·가감속은 안 들어간다.
         """
         from qwen_drive import CameraFrame, DrivingScene, InferenceMode
         from qwen_drive.scene import CAMERA_VIEWS
 
-        if self.planner is None:
+        if not self.has_planner:
             raise RuntimeError("planner-rl 폴더가 없어 경로 계획을 쓸 수 없다")
         t0 = time.perf_counter()
-        n = self.planner.config.num_history_points          # 16점 · 10 Hz = 1.5초
+        n = self.plan_cfg.num_history_points                # 16점 · 10 Hz = 1.5초
         v = max(0.0, float(speed))
-        hist = np.array([[-(n - 1 - i) * 0.1 * v, 0.0, 0.0] for i in range(n)], np.float32)
-        vel = np.tile(np.array([[v, 0.0]], np.float32), (n, 1))
+        hist_src = "straight"
+        if history is not None and np.shape(history) == (n, 3):
+            # 앱이 RaceBox 로 잰 진짜 이력 (현재 자차 좌표계, 오래된 것부터, 마지막 (0,0,0)). 속도·가속도는 차체 기준.
+            hist = np.asarray(history, np.float32)
+            hist[-1] = 0.0
+            vel = (np.asarray(history_velocity, np.float32) if np.shape(history_velocity) == (n, 2)
+                   else np.tile(np.array([[v, 0.0]], np.float32), (n, 1)))
+            acc = (np.asarray(history_acceleration, np.float32) if np.shape(history_acceleration) == (n, 2)
+                   else np.zeros((n, 2), np.float32))
+            v = max(0.0, float(vel[-1, 0]))
+            hist_src = "racebox"
+        else:
+            hist = np.array([[-(n - 1 - i) * 0.1 * v, 0.0, 0.0] for i in range(n)], np.float32)
+            vel = np.tile(np.array([[v, 0.0]], np.float32), (n, 1))
+            acc = np.zeros((n, 2), np.float32)
+        ego_acc = [float(a) for a in ego_acceleration] if hist_src == "racebox" and np.shape(ego_acceleration) == (2,) else [0.0, 0.0]
         # driving_command 는 nav_command 와 순서가 다르다 — 데모 파일에서 확인한 [좌, 직진, 우, -]
         cmd = {0: [0, 1, 0, 0], 1: [1, 0, 0, 0], 2: [0, 0, 1, 0]}[int(nav)]
         front = views.get("front") or []
@@ -248,18 +454,24 @@ class Worker:
             scene_views[tag] = shots(frames)
         scene = DrivingScene(
             views=scene_views,
-            history=hist, history_velocity=vel, history_acceleration=np.zeros((n, 2), np.float32),
-            ego_velocity=[v, 0.0], ego_acceleration=[0.0, 0.0], driving_command=cmd, nav_command=int(nav))
+            history=hist, history_velocity=vel, history_acceleration=acc,
+            ego_velocity=[v, 0.0], ego_acceleration=ego_acc, driving_command=cmd, nav_command=int(nav))
         with self.lock, self.torch.no_grad():
-            out = self.planner.generate_trajectory(
-                scene,
-                mode=InferenceMode.REASONING_PLANNING if reasoning else InferenceMode.DIRECT_PLANNING,
-                num_samples=num_samples, seed=seed)
-        traj = np.asarray(out.trajectories, np.float32)     # [샘플, 50, 3] — 10 Hz 로 5초
+            if self.vlm_backend != "torch":
+                inputs = self.plan_processor(scene, with_reasoning=reasoning, device="cpu")
+                traj, reasoning_text = self.mlx.call(self._plan_mlx, {k: (v.numpy() if hasattr(v, "numpy") else v) for k, v in inputs.items()},
+                                                     num_samples, reasoning, seed)
+            else:
+                out = self.planner.generate_trajectory(
+                    scene,
+                    mode=InferenceMode.REASONING_PLANNING if reasoning else InferenceMode.DIRECT_PLANNING,
+                    num_samples=num_samples, seed=seed)
+                traj, reasoning_text = out.trajectories, out.reasoning or ""
+        traj = np.asarray(traj, np.float32)                  # [샘플, 50, 3] — 10 Hz 로 5초
         self.last_plan = {"traj": traj, "nav": int(nav), "t": time.time()}
         return {
-            "trajectories": traj.round(3).tolist(), "reasoning": out.reasoning or "",
-            "nav": int(nav), "speed": round(v, 2),
+            "trajectories": traj.round(3).tolist(), "reasoning": reasoning_text,
+            "nav": int(nav), "speed": round(v, 2), "hist_src": hist_src,
             "real_views": [k for k, v in real.items() if v],
             "distance": round(float(np.linalg.norm(traj[0, -1, :2])), 1),
             "spread": round(float(np.linalg.norm(traj[:, -1, :2] - traj[0, -1, :2], axis=1).max()), 1),
@@ -273,12 +485,44 @@ Y_RANGE = (-20.0, 20.0)     # 왼쪽(+y) 이 화면 왼쪽
 W_PX, H_PX = int((Y_RANGE[1] - Y_RANGE[0]) * PX_PER_M), int((X_RANGE[1] - X_RANGE[0]) * PX_PER_M)
 
 
+# 이보다 오래된 계획은 아예 안 그린다. **일부러 크게 잡았다** — 떠난 엔진의 선을 지우는 건
+# 시간이 아니라 앱이 보내는 /overlay 지우기(엔진 교체·계획 끄기)가 한다. 나이로 자르면 추측이 된다:
+# 알파마요 + 인식 + 답변 루프가 한 GPU 를 나눠 쓰면 탑뷰가 40초에 한 장인데(9/19 실측 38.8초),
+# 그때 12초로 잘랐더니 그릴 때마다 이미 만료라 궤적이 영영 안 나왔다. 게다가 그 그림 자체가
+# 38초 전 프레임이라, 같은 나이의 계획을 얹는 건 앞뒤가 맞는 쪽이다.
+PLAN_MAX_AGE_S = 120.0
+
+
 def _to_px(x, y):
     """자차 좌표(x 앞, y 왼쪽, m) → 화면 픽셀(가로, 세로)."""
     return (Y_RANGE[1] - y) * PX_PER_M, (X_RANGE[1] - x) * PX_PER_M
 
 
-def render_bev(C, geometry, occ, map_raster, boxes, labels, fov: float, forward: float, plan: dict | None = None) -> bytes:
+def _plan_fade(plan: dict | None, ref_t: float | None = None) -> float:
+    """계획이 **그리고 있는 프레임보다 얼마나 낡았나** → 진하기(0 이면 그리지 말 것).
+
+    기준은 `지금`이 아니라 `ref_t`(그 그림이 찍힌 시각)다. 벽시계로 재면 파이프라인이 느릴 때
+    맞는 것을 지운다: 알파마요가 올라오면 탑뷰 한 장이 40초 걸리는데(9/19 실측 5.8 → 40초),
+    그때 마지막 계획은 늘 「한 사이클 전」이라 6초짜리 곡선은 언제나 바닥이었다. 그런데 그 그림도
+    40초 전 프레임이다 — 같은 시각의 계획을 낡았다고 흐리게 그리고 있던 셈이다.
+    계획이 프레임보다 새것이면 나이는 0 으로 본다(계획은 늘 탑뷰보다 늦게 도착한다).
+    탑뷰와 카메라가 같은 규칙을 써야 해서 함수로 뺐다 — 전에는 같은 식이 두 군데 복사돼 있었다.
+
+    떠난 엔진의 선이 남는 문제는 **앱이 /overlay 로 지워서** 푼다(엔진을 바꾸거나 계획을 끌 때).
+    예전에는 그 길이 없어서, 플래너를 Alpamayo 로 바꿔도 여기 남은 Qwen 의 마지막 선이 그 자리에
+    계속 있었다 — 화면만 보면 새 엔진이 그린 줄 알았다
+    (2026-09-19 실측: 알파마요 44.2 m 인데 화면 선은 56.8 m 짜리 옛것).
+    """
+    if plan is None:
+        return 0.0
+    age = max(0.0, (time.time() if ref_t is None else ref_t) - plan["t"])
+    if age >= PLAN_MAX_AGE_S:
+        return 0.0
+    return 1.0 if age < 3 else max(0.25, 1.0 - (age - 3) / 6)
+
+
+def render_bev(C, geometry, occ, map_raster, boxes, labels, fov: float, forward: float,
+               plan: dict | None = None, frame_t: float | None = None) -> bytes:
     canvas = np.full((H_PX, W_PX, 3), (16, 18, 22), np.uint8)
 
     def paint(xs, ys, colors, size_m):
@@ -334,10 +578,9 @@ def render_bev(C, geometry, occ, map_raster, boxes, labels, fov: float, forward:
             draw.polygon(pts, outline=col + (255,), width=2)
             draw.polygon(pts, fill=col + (70,))
     # 5) 경로 계획 (있으면): 후보 궤적을 옅게, 채택된 것을 굵게. 계획은 탑뷰보다 늦게 오므로 나이를 표시한다.
-    if plan is not None:
-        age = time.time() - plan["t"]
-        fade = 1.0 if age < 3 else max(0.25, 1.0 - (age - 3) / 6)      # 오래된 계획은 흐리게 — 지난 그림임을 눈으로 알린다
-        traj = plan["traj"]
+    fade = _plan_fade(plan, frame_t)
+    if fade > 0:
+        traj = np.asarray(plan["traj"], np.float32)
         for cand in traj[1:]:
             pts = [tuple(_to_px(x, y)) for x, y, _ in cand]
             draw.line(pts, fill=(120, 190, 255, int(70 * fade)), width=2)
@@ -356,20 +599,95 @@ def render_bev(C, geometry, occ, map_raster, boxes, labels, fov: float, forward:
     return buf.getvalue()
 
 
-# ----------------------------------------------------------------------------- 카메라 프레임에 상자 얹기
-def render_cam(C, geometry, frame: "LiveFrame", boxes_lidar, labels, quality: int = 80) -> bytes:
-    """작업자가 분석한 그 프레임 위에 3D 상자를 투영해 그린다(모델 카드의 'Multi-view (pred.)').
+# ----------------------------------------------------------------------------- 카메라 프레임에 상자·계획 얹기
+NEAR_CLIP_M = 1.5      # 자차 앞 이만큼은 그리지 않는다 — 차체에 가려 정보가 없는 자리다.
+                       # 짧게 잡는 이유: 정차·저속에서는 5초 궤적 전체가 몇 m 라, 크게 자르면 선이 통째로 사라진다.
+
+
+def _project_ground(lidar2img, ego2lidar, xy: np.ndarray):
+    """자차 좌표(x 앞, y 왼쪽, 지면 z=0) 점들을 이미지 픽셀로. 카메라 뒤(깊이 ≤ 0)는 무효로 돌려준다.
+
+    ego→lidar 를 먼저 거치는 이유: 탑뷰는 자차 좌표로 그리고(``_to_px``) 카메라 투영 행렬은 라이다 좌표를 받는다.
+    같은 이유로 인식 상자도 ``boxes``(자차) / ``boxes_lidar``(라이다) 두 벌을 쓴다 — 궤적은 자차 쪽이다.
+    이렇게 두면 지면은 자차 좌표에서 z=0 이라 카메라 높이와 무관하게 늘 맞는다.
+
+    ``project_to_image`` 를 쓰지 않는 이유: 그쪽은 상자용이라 코너 하나라도 뒤에 있으면 상자째 버린다.
+    궤적은 앞부분이 늘 카메라 뒤(자차 발밑)라 그 규칙을 쓰면 전부 사라진다 — 점마다 따로 판정한다.
+    """
+    ego = np.column_stack([xy[:, 0], xy[:, 1], np.zeros(len(xy)), np.ones(len(xy))])
+    proj = ego @ np.asarray(ego2lidar, np.float64).T @ np.asarray(lidar2img, np.float64).T
+    depth = proj[:, 2]
+    ok = depth > 0.1
+    uv = np.zeros((len(xy), 2))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        uv[ok] = proj[ok, :2] / depth[ok, None]
+    return np.clip(uv, -1e4, 1e4), ok      # 지평선 근처는 좌표가 발산한다 — PIL 에 넘기기 전에 자른다
+
+
+def _draw_plan_on_cam(draw, lidar2img, ego2lidar, plan, frame_t: float | None = None):
+    """모델이 계획한 5초 경로를 카메라 프레임 지면에 그린다 — 탑뷰에 겹쳐 그리던 그 자료.
+
+    채택 궤적은 자차 폭(1.8 m)만큼 벌린 리본으로 그린다. 선 한 줄로 그리면 먼 쪽이 몇 픽셀로 뭉치는데,
+    폭을 주면 원근이 폭으로 드러나 거리감이 생긴다(그리고 차가 지나갈 자리를 그대로 덮는다).
+    """
+    fade = _plan_fade(plan, frame_t)
+    if fade <= 0:
+        return
+    traj = np.asarray(plan["traj"], np.float64)
+    # 1) 후보 궤적 — 모델이 함께 뽑은 나머지 표본. 얼마나 흔들리는지가 보인다.
+    for cand in traj[1:]:
+        uv, ok = _project_ground(lidar2img, ego2lidar, cand[:, :2])
+        ok &= cand[:, 0] >= NEAR_CLIP_M
+        for i in range(len(uv) - 1):
+            if ok[i] and ok[i + 1]:
+                draw.line([tuple(uv[i]), tuple(uv[i + 1])], fill=(120, 190, 255, int(85 * fade)), width=2)
+    # 2) 채택 궤적 — 진행 방향의 법선으로 좌우 0.9 m 를 벌린다. heading 열 대신 차분을 쓰는 건
+    #    heading 의 기준축 규약에 기대지 않기 위해서다(궤적 자체가 방향을 이미 담고 있다).
+    xy = traj[0][:, :2]
+    step = np.gradient(xy, axis=0)
+    normal = np.stack([-step[:, 1], step[:, 0]], axis=1)
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True) + 1e-9
+    uv_l, ok_l = _project_ground(lidar2img, ego2lidar, xy + normal * 0.9)
+    uv_r, ok_r = _project_ground(lidar2img, ego2lidar, xy - normal * 0.9)
+    near = xy[:, 0] >= NEAR_CLIP_M          # 보닛·대시보드에 가려 어차피 안 보이는 구간
+    ok_l &= near
+    ok_r &= near
+    n = len(xy)
+    for i in range(n - 1):
+        if not (ok_l[i] and ok_l[i + 1] and ok_r[i] and ok_r[i + 1]):
+            continue
+        far = max(0.3, 1.0 - i / n)                              # 멀수록 옅게 — 가까운 1~2초가 눈에 먼저 든다
+        draw.polygon([tuple(uv_l[i]), tuple(uv_l[i + 1]), tuple(uv_r[i + 1]), tuple(uv_r[i])],
+                     fill=(60, 150, 255, int(85 * fade * far)))
+        draw.line([tuple(uv_l[i]), tuple(uv_l[i + 1])], fill=(150, 205, 255, int(185 * fade * far)), width=2)
+        draw.line([tuple(uv_r[i]), tuple(uv_r[i + 1])], fill=(150, 205, 255, int(185 * fade * far)), width=2)
+    # 3) 초 눈금 — 10 Hz 출력이라 1초 = 10점. 카메라에서는 먼 쪽이 뭉쳐 3초까지만 찍는다.
+    uv_c, ok_c = _project_ground(lidar2img, ego2lidar, xy)
+    ok_c &= near
+    for sec in (1, 2, 3):
+        i = min(sec * 10 - 1, n - 1)
+        if not ok_c[i]:
+            continue
+        px, py = uv_c[i]
+        draw.ellipse([px - 4, py - 4, px + 4, py + 4], fill=(255, 255, 255, int(220 * fade)))
+
+
+def render_cam(C, geometry, frame: "LiveFrame", boxes_lidar, labels, quality: int = 80,
+               plan: dict | None = None, frame_t: float | None = None) -> bytes:
+    """작업자가 분석한 그 프레임 위에 3D 상자와 계획 궤적을 투영해 그린다(모델 카드의 'Multi-view (pred.)').
 
     투영 행렬은 원본 해상도로 새로 짠다(모델용 lidar2img 는 896×512 로 접혀 있다). 카메라 자세가 화각·높이 근사값이라
     상자가 차 위에 앉으면 값이 맞고, 떠 있거나 파묻히면 화면의 화각·높이를 돌려 맞출 수 있다 — 보정 도구이기도 하다.
     라이브 영상이 아니라 분석 프레임에 그리는 이유: 인식이 몇 초 늦어 라이브에 얹으면 차가 지나간 자리에 상자가 뜬다.
     """
     img = frame.pil.copy()
+    w, h = img.size
+    draw = ImageDraw.Draw(img, "RGBA")          # 궤적 리본이 반투명이라 RGBA 합성이 필요하다
+    lidar2img = geometry.build_lidar2img(frame.K0, frame.R0, frame.t0)
+    if plan is not None:
+        _draw_plan_on_cam(draw, lidar2img, np.linalg.inv(np.asarray(frame.lidar2ego, np.float64)), plan, frame_t)
     if len(boxes_lidar):
-        w, h = img.size
-        lidar2img = geometry.build_lidar2img(frame.K0, frame.R0, frame.t0)
         uv, valid = geometry.project_to_image(geometry.box_corners(np.asarray(boxes_lidar)), lidar2img, w, h)
-        draw = ImageDraw.Draw(img)
         for i in np.where(valid)[0]:
             col = tuple(C.DET_BOX_COLORS.get(C.DET_CLASS_NAMES[int(labels[i])], (255, 140, 0)))
             pts = [tuple(p) for p in uv[i]]
@@ -543,7 +861,11 @@ def make_handler(worker_ref: dict):
 
         def do_GET(self):
             if self.path.startswith("/health"):
-                self._json(200, {"status": worker_ref.get("status", "loading"), "error": worker_ref.get("error", "")})
+                w = worker_ref.get("worker")
+                self._json(200, {"status": worker_ref.get("status", "loading"), "error": worker_ref.get("error", ""),
+                                 "vlm": w.vlm_variant if w else None, "vlm_variants": w.vlm_variants() if w else {},
+                                 # GPU 메모리 — 느려졌을 때 스왑인지 모델인지 여기서 갈린다
+                                 "mem": w.mlx.call(w.mem) if w else {}})
             else:
                 self._json(404, {"error": "not found"})
 
@@ -557,16 +879,52 @@ def make_handler(worker_ref: dict):
                 out = worker_ref["worker"].plan(
                     views, float(body.get("speed", 0.0)), int(body.get("nav", 0)),
                     num_samples=int(body.get("samples", 6)), reasoning=bool(body.get("reasoning", True)),
-                    seed=int(body.get("seed", 0)))
+                    seed=int(body.get("seed", 0)), history=body.get("history"),
+                    history_velocity=body.get("history_velocity"), history_acceleration=body.get("history_acceleration"),
+                    ego_acceleration=body.get("ego_acceleration"))
                 self._json(200, out)
             except Exception as exc:  # noqa: BLE001 — 오류는 앱 화면에 띄운다
                 self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+        def _overlay(self):
+            """POST /overlay — **다른 프로세스가 그린 궤적**을 받아 다음 탑뷰·카메라 그림에 겹친다.
+
+            그리는 자리는 여기 하나뿐이다(`render_bev`·`render_cam`). Qwen 플래너는 이 작업자 안에
+            있어 `plan()` 이 `self.last_plan` 을 직접 채우지만, Alpamayo 를 고르면 궤적은 다른 포트의
+            작업자에서 나온다 — 그 길이 없어서 알파마요 궤적은 화면 어디에도 안 그려졌다(2026-09-19).
+
+            본문 {"trajectories": [[[x, y, heading] × 점] × 샘플], "nav": 0직진|1좌|2우}
+                  — 자차 좌표계(x 앞·y 왼쪽), 10 Hz, 첫 샘플이 채택 궤적. /plan 응답 그대로 넘기면 된다.
+                  {"trajectories": null} 이면 지운다(계획을 껐을 때).
+            """
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                traj = body.get("trajectories")
+                if not traj:
+                    worker_ref["worker"].last_plan = None
+                    return self._json(200, {"ok": True, "cleared": True})
+                arr = np.asarray(traj, np.float32)
+                if arr.ndim != 3 or arr.shape[2] < 2:
+                    raise ValueError(f"궤적 모양이 [샘플, 점, 3] 이 아니다: {arr.shape}")
+                worker_ref["worker"].last_plan = {"traj": arr, "nav": int(body.get("nav", 0)), "t": time.time()}
+                return self._json(200, {"ok": True, "samples": int(arr.shape[0]), "points": int(arr.shape[1])})
+            except Exception as exc:  # noqa: BLE001
+                return self._json(400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
         def do_POST(self):
             if worker_ref.get("status") != "ready":
                 return self._json(503, {"error": "model not ready: " + worker_ref.get("status", "")})
             if self.path.startswith("/plan"):
                 return self._plan()
+            if self.path.startswith("/overlay"):
+                return self._overlay()
+            if self.path.startswith("/vlm"):           # POST /vlm {"variant": "mlx-bf16"|"mlx-8bit"|"mlx-4bit"}
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                    secs = worker_ref["worker"].set_vlm(str(body.get("variant", "")))
+                    return self._json(200, {"ok": True, "vlm": worker_ref["worker"].vlm_variant, "seconds": secs})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             if not self.path.startswith("/infer"):
                 return self._json(404, {"error": "not found"})
             if worker_ref.get("status") != "ready":
@@ -577,7 +935,8 @@ def make_handler(worker_ref: dict):
             try:
                 cams = [dict(c, pil=Image.open(io.BytesIO(base64.b64decode(c.pop("jpg"))))) for c in body["cams"]]
                 out = worker_ref["worker"].infer(cams, float(q.get("thr", 0.25)),
-                                                 view=q.get("view", "bev"), occ=q.get("occ", "1") not in ("0", "false"))
+                                                 view=q.get("view", "bev"), occ=q.get("occ", "1") not in ("0", "false"),
+                                                 frame_t=body.get("frame_t"))
                 self._json(200, out)
             except Exception as exc:  # noqa: BLE001 — 오류는 앱 화면에 띄운다
                 self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
@@ -586,17 +945,30 @@ def make_handler(worker_ref: dict):
 
 
 def main():
+    global CACHE_LIMIT_GB
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=8791)
     parser.add_argument("--model", default=str(ROOT / "Qwen-Drive-1.0-4B"))
     parser.add_argument("--device", default="mps")
+    parser.add_argument("--backend", choices=("mlx", "torch"), default="mlx", help="인식 헤드 실행기 — mlx 가 기본(3D 합성곱이 torch MPS 의 1/3 시간)")
+    parser.add_argument("--heads-dtype", choices=("bfloat16", "float32"), default="bfloat16",
+                        help="MLX 헤드 정밀도. float32 는 MLX_METAL_GPU_ARCH=apple9 환경변수와 함께(없으면 M5 가 bf16 정밀도로 돌린다)")
+    parser.add_argument("--vlm", choices=("mlx-bf16", "mlx-8bit", "mlx-4bit", "torch"), default="mlx-bf16",
+                        help="VLM(탭·추론 문장·플래너 캐시) 실행기. mlx-* 면 torch VLM 을 안 올리고 플래너도 MLX")
+    parser.add_argument("--vlm16", default=None, help="mlx-vlm bf16 폴더 (기본 Qwen-Drive-1.0-4B-VLM-mlx-bf16)")
+    parser.add_argument("--vlm8", default=None, help="mlx-vlm 8bit 폴더 (기본 Qwen-Drive-1.0-4B-VLM-mlx-8bit)")
+    parser.add_argument("--vlm4", default=None, help="mlx-vlm 4bit 폴더 (기본 Qwen-Drive-1.0-4B-VLM-mlx-4bit)")
+    parser.add_argument("--mlx-cache-gb", type=int, default=CACHE_LIMIT_GB,
+                        help="MLX 버퍼 캐시 한도(GB). 0 = 한도 없음(MLX 기본 — 64GB 기계에서 53GB 를 붙든다)")
     args = parser.parse_args()
+    CACHE_LIMIT_GB = args.mlx_cache_gb
     ref: dict = {"status": "loading"}
 
     def load():
         try:
             t0 = time.perf_counter()
-            ref["worker"] = Worker(Path(args.model), args.device)
+            ref["worker"] = Worker(Path(args.model), args.device, backend=args.backend, heads_dtype=args.heads_dtype,
+                                   vlm=args.vlm, vlm16=args.vlm16, vlm8=args.vlm8, vlm4=args.vlm4)
             # 첫 프레임이 느리지 않게: GPU 커널 준비와 빈 볼륨 응답 계산을 준비 단계에서 끝낸다
             ref["worker"].infer([{"view": "front", "pil": Image.new("RGB", (1280, 720), (90, 90, 90)),
                                   "fov": 65, "height": 1.5, "forward": 1.7, "pitch": 0.0, "yaw": 0.0}],

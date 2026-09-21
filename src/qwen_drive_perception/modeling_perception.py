@@ -224,12 +224,10 @@ class QwenDrivePerception(PreTrainedModel):
     # ---------------------------------------------------------------- public
 
     @torch.no_grad()
-    def infer(self, inputs: dict, img_metas: dict) -> dict:
-        """One perception forward: 3D boxes, occupancy and map segmentation.
+    def taps(self, inputs: dict, img_metas: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """VLM 을 한 번 통과시켜 헤드가 먹는 두 특징을 뽑는다 — ``(img_vit_feats [N, H, W, vit_dim], img_llm_feats [N, H/2, W/2, llm_dim])``.
 
-        ``inputs`` is the processor output (``input_ids``, ``pixel_values``,
-        ``image_grid_thw``); ``img_metas`` carries ``lidar2img``, ``lidar2ego``,
-        ``img_shape``, ``dataset_type`` and ``cam_order``.
+        ``infer`` 의 앞부분을 떼어 낸 것. MLX 헤드(``qwen_drive_perception_mlx``)도 이 둘을 입력으로 받는다.
         """
         if self._vlm is None:
             raise RuntimeError("call attach(vlm, processor) before infer()")
@@ -277,6 +275,17 @@ class QwenDrivePerception(PreTrainedModel):
         llm_tokens = llm_tokens[-num_cams * tokens_per_img :]
         img_llm_feats = llm_tokens.view(num_cams, grid_h // 2, grid_w // 2, -1)
         img_vit_feats = torch.stack(vit_feats[-num_cams:], dim=0)
+        return img_vit_feats, img_llm_feats
+
+    @torch.no_grad()
+    def infer(self, inputs: dict, img_metas: dict) -> dict:
+        """One perception forward: 3D boxes, occupancy and map segmentation.
+
+        ``inputs`` is the processor output (``input_ids``, ``pixel_values``,
+        ``image_grid_thw``); ``img_metas`` carries ``lidar2img``, ``lidar2ego``,
+        ``img_shape``, ``dataset_type`` and ``cam_order``.
+        """
+        img_vit_feats, img_llm_feats = self.taps(inputs, img_metas)
 
         dtype = next(self.bev_modeling.parameters()).dtype
         outs = self.bev_modeling(
