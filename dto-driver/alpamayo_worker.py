@@ -133,17 +133,17 @@ class AlpamayoPlanner:
         self.processor = helper.get_processor(self.model.tokenizer)
         self.front = None
         self.eos_id = self.model.tokenizer.convert_tokens_to_ids(to_special_token("traj_future_start"))
-        if mlx_vlm:
+        if mlx_vlm:                                        # 안 주면 torch 가 VLM 까지 다 한다 — MLX 는 건드리지 않는다
             import gc
 
+            import mlx.core as mx
             from alpamayo1_5.mlx_bridge import MlxVlmFront
 
-        # MLX 는 놓은 GPU 버퍼를 OS 에 안 돌려주고 캐시에 쌓는다. 한도를 안 주면 기계가 권하는 최대
-        # 작업집합(64GB 에서 53GB)까지 붙들어, 같은 기계의 앱·탑뷰 작업자를 스왑으로 민다.
-        # 탑뷰 쪽 실측(2026-09-20): 4GB 와 16GB 가 속도 차이가 없다. **여기 알파마요 경로는 미검증.**
-        import mlx.core as mx
-        if MLX_CACHE_GB:
-            mx.set_cache_limit(MLX_CACHE_GB << 30)
+            # MLX 는 놓은 GPU 버퍼를 OS 에 안 돌려주고 캐시에 쌓는다. 한도를 안 주면 기계가 권하는 최대
+            # 작업집합(64GB 에서 53GB)까지 붙들어, 같은 기계의 앱·탑뷰 작업자를 스왑으로 민다.
+            # 탑뷰 쪽 실측(2026-09-20): 4GB 와 16GB 가 속도 차이가 없다. **여기 알파마요 경로는 미검증.**
+            if MLX_CACHE_GB:
+                mx.set_cache_limit(MLX_CACHE_GB << 30)
 
             self.model.vlm = None                          # 다리를 쓰면 torch VLM 은 쓸 일이 없다
             gc.collect(); torch.mps.empty_cache()
