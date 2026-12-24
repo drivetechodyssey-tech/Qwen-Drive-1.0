@@ -34,7 +34,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 import numpy as np
 import torch
 
-import alpamayo_worker as W          # _decode · _history_to_pose · VIEW_* · APP_POINTS 재사용
+import alpamayo_worker as W          # refuse_foreign · _decode · _history_to_pose · VIEW_* · APP_POINTS 재사용
 
 DEFAULT_VLM = os.path.expanduser("~/Projects/alpamayo-mac/a2-mlx-4bit/vlm")
 DEFAULT_EXPERT = os.path.expanduser("~/Projects/alpamayo-mac/a2-mlx-4bit/expert/weights.safetensors")
@@ -178,11 +178,15 @@ def serve(port: int, vlm: str, expert: str, device: str):
             self.wfile.write(raw)
 
         def do_GET(self):
+            if W.refuse_foreign(self):
+                return
             if self.path.startswith("/health"):
                 return self._json(200, {"status": ref["status"], "engine": "alpamayo2-super"})
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
+            if W.refuse_foreign(self):
+                return
             if not self.path.startswith("/plan"):
                 return self._json(404, {"error": "not found"})
             if ref["status"] != "ready":

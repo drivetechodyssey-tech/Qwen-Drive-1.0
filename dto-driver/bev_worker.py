@@ -859,7 +859,24 @@ def make_handler(worker_ref: dict):
             self.end_headers()
             self.wfile.write(body)
 
+        def _refuse_foreign(self) -> bool:
+            """앱(app.py)이 부른 요청만 받는다. 아니면 403 을 보내고 True. GET·POST 둘 다 맨 앞에서 부른다.
+
+            브라우저는 이 맥 안에 있어서, 열어 둔 다른 웹페이지가 127.0.0.1 로 요청을 보낼 수 있다 —
+            /overlay 로 **탑뷰에 가짜 경로를 그리거나** /plan·/infer 로 GPU 를 붙들 수 있었다(12/24 재현).
+            앱은 urllib 로 부르므로 Origin 이 없다 → Origin 이 있으면 브라우저가 보낸 것이니 전부 거절한다.
+            Host 가 이 맥 주소가 아니면 자기 도메인을 127.0.0.1 로 바꿔치기한 것(DNS 리바인딩)이다 → 거절.
+            """
+            origin = self.headers.get("Origin")
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            if origin or (host and host not in ("127.0.0.1", "localhost", "[::1]")):
+                self.send_error(403, "cross-origin request refused")
+                return True
+            return False
+
         def do_GET(self):
+            if self._refuse_foreign():
+                return
             if self.path.startswith("/health"):
                 w = worker_ref.get("worker")
                 self._json(200, {"status": worker_ref.get("status", "loading"), "error": worker_ref.get("error", ""),
@@ -912,6 +929,8 @@ def make_handler(worker_ref: dict):
                 return self._json(400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
         def do_POST(self):
+            if self._refuse_foreign():
+                return
             if worker_ref.get("status") != "ready":
                 return self._json(503, {"error": "model not ready: " + worker_ref.get("status", "")})
             if self.path.startswith("/plan"):

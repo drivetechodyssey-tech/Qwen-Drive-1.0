@@ -47,6 +47,22 @@ NAV_TEXT = {0: None, 1: "Turn left at the next intersection", 2: "Turn right at 
 APP_POINTS = 50                                  # 앱 화면이 그리는 점 수 (10Hz · 5초)
 
 
+def refuse_foreign(handler: BaseHTTPRequestHandler) -> bool:
+    """앱(app.py)이 부른 요청만 받는다. 아니면 403 을 보내고 True. GET·POST 둘 다 맨 앞에서 부른다.
+
+    브라우저는 이 맥 안에 있어서, 열어 둔 다른 웹페이지가 127.0.0.1 로 요청을 보내 모델을 돌릴 수 있다.
+    앱은 urllib 로 부르므로 Origin 이 없다 → Origin 이 있으면 브라우저가 보낸 것이니 전부 거절한다.
+    Host 가 이 맥 주소가 아니면 자기 도메인을 127.0.0.1 로 바꿔치기한 것(DNS 리바인딩)이다 → 거절.
+    alpamayo2_worker 도 이 함수를 쓴다. bev_worker 는 다른 가상환경이라 같은 검사를 따로 가진다.
+    """
+    origin = handler.headers.get("Origin")
+    host = (handler.headers.get("Host") or "").rsplit(":", 1)[0]
+    if origin or (host and host not in ("127.0.0.1", "localhost", "[::1]")):
+        handler.send_error(403, "cross-origin request refused")
+        return True
+    return False
+
+
 def _decode(b64: str) -> torch.Tensor:
     """JPEG base64 → (3, H, W) uint8"""
     im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
@@ -230,11 +246,15 @@ def serve(port: int, model_id: str, device: str, vlm_config: str | None, mlx_vlm
             self.wfile.write(raw)
 
         def do_GET(self):
+            if refuse_foreign(self):
+                return
             if self.path.startswith("/health"):
                 return self._json(200, {"status": ref["status"], "engine": "alpamayo-1.5"})
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
+            if refuse_foreign(self):
+                return
             if not self.path.startswith("/plan"):
                 return self._json(404, {"error": "not found"})
             if ref["status"] != "ready":
