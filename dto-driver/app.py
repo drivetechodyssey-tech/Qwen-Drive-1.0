@@ -2323,7 +2323,26 @@ def make_handler(state: State, server_ref: dict):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def _refuse_foreign(self) -> bool:
+            """이 맥에서 이 앱 주소로 온 요청만 받는다. 아니면 403 을 보내고 True. **읽기(GET)·조작(POST) 둘 다** 맨 앞에서 부른다.
+
+            포트를 127.0.0.1 에만 열어도 브라우저는 이 맥 안에 있어서, 열어 둔 다른 웹페이지가 여기로 요청을 보낼 수 있다.
+            - Origin: 다른 사이트 페이지가 보낸 요청에 브라우저가 붙인다 → 이 맥 주소가 아니면 거절(녹화를 몰래 끄는 것 방지).
+            - Host: 자기 도메인을 127.0.0.1 로 바꿔치기하는 수법(DNS 리바인딩)은 Origin 검사를 지나가지만 Host 에
+              그 도메인이 남는다 → 거절(카메라 화면 · 위치 · 지난 경로를 읽어 가는 것 방지. 12/24 전에는 POST 에만 있었다).
+            Origin 없는 요청(주소창 · RaceBox 브리지 · curl 같은 이 맥의 프로그램)은 그대로 받는다.
+            """
+            origin = self.headers.get("Origin")
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            if (origin and origin != "null" and urllib.parse.urlsplit(origin).hostname not in ("127.0.0.1", "localhost", "::1")) \
+                    or origin == "null" or (host and host not in ("127.0.0.1", "localhost", "[::1]")):
+                self.send_error(403, "cross-origin request refused")
+                return True
+            return False
+
         def do_GET(self):
+            if self._refuse_foreign():
+                return
             path = self.path.split("?")[0]
             if path == "/":
                 try:
@@ -2407,15 +2426,7 @@ def make_handler(state: State, server_ref: dict):
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
-            # 조작 요청은 이 앱 화면에서 온 것만 받는다. 브라우저는 다른 사이트 페이지가 보내는 POST 에 Origin 을
-            # 붙이므로, Origin 이 있는데 이 맥 주소가 아니면 거절한다(다른 웹페이지가 녹화를 몰래 끄는 것 방지).
-            # Origin 없는 요청(RaceBox 브리지 · curl 같은 이 맥의 프로그램)은 그대로 받는다.
-            local = ("127.0.0.1", "localhost", "[::1]")
-            origin = self.headers.get("Origin")
-            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
-            if (origin and origin != "null" and urllib.parse.urlsplit(origin).hostname not in ("127.0.0.1", "localhost", "::1")) \
-                    or origin == "null" or (host and host not in local):
-                self.send_error(403, "cross-origin request refused")
+            if self._refuse_foreign():
                 return
             length = int(self.headers.get("Content-Length", 0))
             data = json.loads(self.rfile.read(length) or b"{}")
