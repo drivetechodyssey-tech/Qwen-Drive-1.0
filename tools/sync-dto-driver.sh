@@ -71,7 +71,7 @@ for name in ("app.py", "bev_worker.py", "make_app.sh", "alpamayo_worker.py", "al
     for a, b in REPL.items():
         t2 = t2.replace(a, b)
     # OSM User-Agent 의 연락처 칸 — 개발본엔 개인 메일이 있다. 공개판은 저장소 주소로 (메일을 이 파일에 적지 않으려고 정규식)
-    t2 = re.sub(r"\(personal driving tool; [^)]*\)", "(+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)", t2)
+    t2 = re.sub(r"\(personal driving tool[^)]*\)", "(+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)", t2)
     if t2 != t:
         p.write_text(t2)
         print(f"{name}: 개발 환경 이름을 배포판 것으로")

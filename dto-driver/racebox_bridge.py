@@ -216,7 +216,10 @@ class Poster:
             # 위치도 같이 — 앱이 자차를 실제 지도 위에 찍으려면 이게 있어야 한다.
             # 앱(app.py 의 /api/plan)은 모르는 키를 조용히 버리므로, 받는 쪽도 함께 고쳐야 값이 남는다.
             payload.update(lat=round(s.lat_deg, 7), lon=round(s.lon_deg, 7),
-                           heading=round(s.heading_deg, 1), num_sv=int(s["num_sv"]))
+                           heading=round(s.heading_deg, 1), num_sv=int(s["num_sv"]),
+                           # GNSS 시각(주 안의 ms) — 앱의 원본 녹화(raw/racebox.jsonl)가 같은 표본이 두 번 갔는지·
+                           # 기기 시각으로 몇 ms 간격인지 가리는 데 쓴다. 앱 화면·계획은 안 쓴다.
+                           itow=int(s["itow"]))
             if s["h_acc"] != 0xFFFFFFFF:      # u-blox 는 값이 없으면 0xFFFFFFFF 를 넣는다
                 payload["h_acc"] = round(s["h_acc"] / 1000, 2)
         self._post(payload)

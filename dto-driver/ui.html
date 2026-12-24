@@ -156,6 +156,7 @@
   <span class="chip" id="chip-bev" title="탑뷰 작업자(인식 헤드 + 인식 VLM) — 상자·점유·차선을 만든다. 머리글의 「구성」으로 올리고 내린다(내리면 메모리 약 12 GB 가 빈다). 정밀도·점유 계산은 아래 「인식 · 계획」"><i class="dot" id="bevdot"></i><b>탑뷰</b><span id="bevstat">—</span></span>
   <span class="chip" id="chip-plan" title="경로 계획(5초 궤적). 켜고 끄기는 지도 칸의 「계획」 버튼"><i class="dot" id="plandot"></i><b>계획</b><span id="planstat">—</span></span>
   <span class="chip" id="rbhead" title="RaceBox — 블루투스로 받는 GNSS(위성 위치·속도). 앱이 시작할 때 브리지를 켜고, 정지·종료하면 끈다. 블루투스 수신은 정상이 초당 25번(25Hz). 위성 수·정확도는 지도 칸 왼쪽 아래"><i class="dot off" id="rbdot"></i><b>RaceBox</b><span id="rbtext">—</span></span>
+  <span class="chip" id="chip-raw" title="원본 녹화 — 상자·경로를 안 그린 카메라 프레임을 0.1초마다 run 폴더의 raw/ 에, 받은 시각과 함께 남긴다(RaceBox 표본·경로 안내도). 켜고 끄기는 아래 설정 띠의 「원본 녹화」"><i class="dot off" id="rawdot"></i><b>원본</b><span id="rawstat">—</span></span>
   <button class="mini hidden" id="rbstart" style="flex:none" title="「RaceBox Bridge」 앱을 다시 띄운다 — 떠 있던 게 멈춰 있으면 내리고 새로 연다">브리지 켜기</button>
   </div>
   <div class="hdrbtns">
@@ -358,6 +359,13 @@
     <div class="row">
       <input type="text" id="question" style="flex:1;min-width:260px" title="모델에게 매번 묻는 질문">
       <button class="primary mini" id="apply">질문 적용</button>
+    </div>
+  </div>
+  <div class="grp">
+    <h3 title="상자·경로를 그리기 전 카메라 프레임을 0.1초마다(카메라가 새 프레임을 줄 때만) run 폴더의 raw/ 에 남긴다. 받은 시각·RaceBox 표본·경로 안내 상태도 같이. 디스크 여유가 20 GB 아래면 스스로 멈춘다. 앱을 켤 때마다 켬으로 시작한다">원본 녹화</h3>
+    <div class="row">
+      <label><input type="checkbox" id="rawon"> 원본 녹화</label>
+      <span class="note" id="rawnote"></span>
     </div>
   </div>
   <span id="rundir" title="이 실행의 기록 폴더 — 답·탑뷰·계획이 파일로 남는다"></span>
@@ -715,7 +723,25 @@ function planWarnText(nav, real) {
     : '카메라 1대: 좌·우전 뷰에 전방 화면을 넣는다. 직진은 견딘다(0.36 → 0.74 m). 좌·우회전은 크게 틀린다(2.2~2.9 m).';
 }
 let lastPlanId = 0, routeAuto = false, lastPlan = null, lastRig = null;
-$('plantoggle').onclick = () => post('/api/plan', {enabled: $('plantoggle').dataset.enabled !== '1'});
+// 원본 녹화 — 머리글 칩(녹화 중 · 쓴 용량 · 버린 수)과 설정 띠의 켬/끔
+$('rawon').onchange = () => post('/api/raw', {enabled: $('rawon').checked}).then(refresh);
+function renderRaw(r) {
+  if (document.activeElement !== $('rawon')) $('rawon').checked = !!r.enabled;
+  const gb = r.bytes >= 1e9 ? (r.bytes / 1e9).toFixed(2) + ' GB' : (r.bytes / 1e6).toFixed(0) + ' MB';
+  const n = Object.values(r.saved || {}).reduce((a, b) => a + b, 0);
+  const drop = r.dropped_total ? ` · 버림 ${r.dropped_total}` : '';
+  let txt, dot;
+  if (!r.enabled) { txt = '끔'; dot = 'off'; }
+  else if (r.halted) { txt = '멈춤 — ' + r.halted; dot = 'bad'; }
+  else { txt = `녹화 중 ${gb} · ${n}장${drop}`; dot = r.dropped_total ? '' : 'ok'; }
+  $('rawstat').textContent = txt; $('rawdot').className = 'dot ' + dot;
+  $('chip-raw').title = $('chip-raw').title.split('\n')[0] + (r.dir ? '\n폴더 ' + r.dir : '');
+  const per = Object.entries(r.saved || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
+  $('rawnote').textContent = [r.halted && r.enabled ? r.halted : '',
+    `${gb}${r.mb_per_min != null ? ` (분당 ${r.mb_per_min} MB)` : ''}`, per, r.dropped_total ? `버린 프레임 ${r.dropped_total}` : '',
+    r.free_gb != null ? `디스크 여유 ${r.free_gb} GB` : '', `JPEG ${r.jpeg_q}`].filter(Boolean).join(' · ');
+}
+$('plantoggle').onclick =() => post('/api/plan', {enabled: $('plantoggle').dataset.enabled !== '1'});
 $('planspeed').onchange = () => post('/api/plan', {speed: +$('planspeed').value, speed_src: 'manual'});
 $('planint').onchange = () => post('/api/plan', {interval: +$('planint').value});
 // ── 구성 (머리글) ─────────────────────────────────────────────────────────
@@ -917,6 +943,7 @@ async function refresh() {
     }));
   }
   $('rundir').textContent = s.run_dir ? '기록 ' + s.run_dir : '';
+  if (s.raw) renderRaw(s.raw);
   renderCameras(s);
   if (s.bev) renderBev(s.bev);
   renderStage(s);

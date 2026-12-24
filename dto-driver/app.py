@@ -17,7 +17,9 @@ import math
 from contextlib import nullcontext
 import json
 import os
+import queue
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -266,7 +268,7 @@ def apply_camera_calib(state: "State", source) -> None:
 # 둘 다 인터넷이 있어야 한다 — 경로를 한 번 받아두면 그 뒤 안내는 오프라인에서도 돈다.
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_URL = "https://router.project-osrm.org/route/v1/driving/"
-NET_UA = "DTO-Driver/1.0 (+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)"
+NET_UA = "DTO-Driver/1.0 (+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)"   # 연락처(이메일)는 넣지 않는다 — 요청마다 바깥 서버로 나간다
 
 # OSRM 의 회전 표현 → 한국어. modifier 가 좌·우를 가르고, type 이 무슨 동작인지 말한다.
 TURN_KO = {"left": "좌회전", "slight left": "왼쪽", "sharp left": "급좌회전",
@@ -380,6 +382,9 @@ def advance_route(state: "State", lat: float, lon: float) -> None:
     # 경로 따라 내비 버튼을 자동으로 — 회전이 코앞일 때만 바꾸고 지나면 직진으로 되돌린다
     if r["auto_nav"]:
         state.plan["nav"] = nav_from_modifier(s["mod"]) if (r["next_dist"] or 9999) < 80 else 0
+    raw = getattr(state, "raw", None)
+    if raw is not None:
+        raw.route_line("pos")       # 원본 녹화: 위치가 올 때마다(RaceBox 10 Hz) 다음 회전·남은 거리를 시각과 함께
 
 
 # ----------------------------------------------------------------------------- 지도 타일
@@ -402,7 +407,7 @@ def fetch_tile(z: int, x: int, y: int) -> bytes:
         return p.read_bytes()
     req = urllib.request.Request(
         TILE_URL.format(z=z, x=x, y=y),
-        headers={"User-Agent": "DTO-Driver/1.0 (+https://github.com/drivetechodyssey-tech/Qwen-Drive-1.0)"})
+        headers={"User-Agent": NET_UA})
     with urllib.request.urlopen(req, timeout=5) as resp:
         body = resp.read()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -586,6 +591,10 @@ class Source:
         self.error = ""
         self.frozen_since = 0.0    # 같은 그림이 계속 오기 시작한 시각 — 연속성 카메라가 일시정지되면 카운터는 돌고 그림만 멈춘다
         self._sig, self._sig_t = None, 0.0
+        # 원본 녹화(RawRecorder) — 녹화기가 0.5초마다 「너는 front/left/right」 라고 붙여 준다.
+        # 여기서는 받은 프레임을 넘겨주기만 한다(인코딩·쓰기는 녹화기의 별도 스레드).
+        self.recorder = None
+        self.rec_view = ""
         self.lock = threading.Lock()
         self.stop = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
@@ -616,6 +625,12 @@ class Source:
             if self.speed_ref is None or now - self.speed_ref[1] >= 0.15:
                 self.speed_pair = (self.speed_ref, (frame, now)) if self.speed_ref else None
                 self.speed_ref = (frame, now)
+        # 원본 녹화: **여기 프레임이 모델(답변·탑뷰·계획)이 받는 바로 그 프레임**이다 — 폭 축소(--width) ·
+        # 어안 펴기(켜져 있으면)까지 거쳤고, 상자·경로 리본은 아직 안 그려졌다(그건 작업자가 cam_jpg 에 따로 그린다).
+        # 소스가 새 프레임을 줄 때만 불리므로 같은 그림을 두 번 저장하지 않는다. now = 앱이 프레임을 받은 시각.
+        rec = self.recorder
+        if rec is not None:
+            rec.offer(self.rec_view, frame, now, dewarp)
 
     def _run(self):
         try:
@@ -779,6 +794,254 @@ def open_source(spec: str, start: float, width: int, main_thread: bool) -> Sourc
     return Source(spec, start=start, width=width, cap=cap, name=name)
 
 
+# ----------------------------------------------------------------------------- 원본 녹화
+# 왜: run 폴더의 cam_N.jpg 는 작업자가 3D 상자·경로 리본을 **그려 넣은** 그림이라 모델 입력으로 다시 못 쓴다
+# (2026-12-03, Alpamayo 2 Edge 표본을 실차 기록으로 만들려다 막힘). 그래서 아무것도 안 그린 프레임을
+# 10 Hz 로, 실제 받은 시각과 함께 raw/ 에 따로 남긴다. 기존 저장물(cam_N·plan·bev·track)은 그대로다.
+RAW_HZ = 10.0
+RAW_TOL_S = 0.02          # 카메라 프레임이 0.1초 눈금에 딱 안 떨어진다 — 25~60fps 의 반 프레임쯤 일찍 와도 받는다
+RAW_JPEG_Q = 90           # 2026-12-03 실측으로 정함 — HANDOFF 「원본 녹화」 절의 분당 MB
+RAW_QUEUE = 30            # 1280×720 BGR 한 장 2.7 MB → 30장 ≈ 83 MB. 넘치면 버리고 센다(조용히 밀리지 않게)
+RAW_MIN_FREE_GB = 20.0    # 디스크 여유가 이 아래면 프레임 저장을 자동으로 멈춘다
+
+
+class RawRecorder:
+    """원본 프레임 · RaceBox 표본 · 경로 안내 상태를 run 폴더의 raw/ 에 남긴다.
+
+    raw/front/000001.jpg …   (left/ right/ — 3대면 카메라별 폴더)
+    raw/frames.jsonl          한 줄 = 한 장: {"t": 받은 시각(epoch 초), "cam", "file", "seq", "w", "h", "stage", "dewarp"}
+    raw/racebox.jsonl         브리지가 미는 위치 표본 한 줄씩(앱이 받은 시각 t) + 연결 상태가 바뀔 때 event 줄
+    raw/route.jsonl           경로 안내 상태: 위치가 올 때마다(src=pos) + 1초마다(src=tick). 경로가 없으면 on=false
+    raw/events.jsonl          녹화 시작(앱 시작 포함)·끔·켬·디스크 부족 자동 멈춤
+
+    **어느 단계의 프레임인가**: `Source._publish` 에서 폭 축소(--width, 기본 1280) → 어안 펴기(켜져 있으면) 뒤,
+    history/dense 버퍼에 들어가는 **그 프레임**이다. 즉 답변·탑뷰·Qwen 계획·Alpamayo 계획이 받는 것과 같다.
+    예외: 「한 대를 가상 3대로」(리그)를 켜면 계획은 펴기 **전** 원본을 리그로 다시 렌더해 쓴다 — 그 그림은 안 남긴다.
+    stage 칸: "resized"(펴기 없음) | "dewarp"(펴기 뒤, dewarp 칸에 [원본 화각, 펴진 화각]).
+
+    디스크 쓰기(JPEG 인코딩 포함)는 전부 이 클래스의 쓰기 스레드가 한다. 카메라 스레드는 큐에 넣기만 하고,
+    큐가 차 있으면 그 프레임을 버리고 dropped 를 센다 — 계획·탑뷰 쪽을 기다리게 하지 않는다.
+    """
+
+    def __init__(self, state: "State"):
+        self.state = state
+        self.dir = state.run_dir / "raw"
+        self.enabled = True              # 화면의 「원본 녹화」 — 기본 켬. settings.json 에 안 남긴다(다음 실행도 켬으로 시작)
+        self.halted = ""                 # 디스크 부족 등으로 프레임 저장을 스스로 멈춘 이유(사용자가 다시 켜면 지운다)
+        self.error = ""
+        self.q: queue.Queue = queue.Queue(maxsize=RAW_QUEUE)
+        self.lines: queue.Queue = queue.Queue(maxsize=50000)
+        self.lock = threading.Lock()
+        self.saved: dict = {}            # cam → 저장한 장 수
+        self.dropped: dict = {}          # cam → 큐가 차서 버린 장 수
+        self.seq: dict = {}
+        self.due: dict = {}              # cam → 다음 저장 눈금(받은 시각 기준)
+        self.bytes = 0
+        self.frame_bytes = 0
+        self.active_s = 0.0              # 프레임 저장이 실제로 돈 시간 — 분당 MB 의 분모
+        self.free_gb = None
+        self._files: dict = {}
+        self._made: set = set()
+        self._rb_state = None
+        threading.Thread(target=self._writer, daemon=True, name="raw-writer").start()
+        threading.Thread(target=self._house, daemon=True, name="raw-house").start()
+        self.line("events.jsonl", {"t": round(time.time(), 3), "event": "recording_on", "by": "app_start",
+                                   "jpeg_q": RAW_JPEG_Q, "hz": RAW_HZ})
+
+    # -- 카메라 스레드에서 (가볍게) -------------------------------------------------------------
+    def frames_on(self) -> bool:
+        return self.enabled and not self.halted
+
+    def offer(self, view: str, frame, t: float, dewarp) -> None:
+        if not view or not self.frames_on():
+            return
+        due = self.due.get(view, 0.0)
+        if t < due - RAW_TOL_S:
+            return
+        # 다음 눈금: 밀리지 않았으면 0.1초 뒤 눈금, 크게 밀렸으면(소스가 느림·멈췄다 옴) 지금부터 다시
+        self.due[view] = due + 1 / RAW_HZ if t - due < 1 / RAW_HZ else t + 1 / RAW_HZ
+        stage = ("dewarp", [dewarp.raw_fov, dewarp.out_fov]) if dewarp is not None else ("resized", None)
+        try:
+            self.q.put_nowait((view, frame, t, stage))
+        except queue.Full:
+            with self.lock:
+                self.dropped[view] = self.dropped.get(view, 0) + 1
+
+    # -- 아무 스레드에서 (줄 기록은 큐로만) -------------------------------------------------------
+    def line(self, fname: str, obj: dict) -> None:
+        if not self.enabled:
+            return
+        # 디스크 부족으로 프레임 저장이 멈췄으면 글 기록(racebox · route)도 멈춘다 — 멈춘 사실을 적는 events 만 통과
+        if self.halted and fname != "events.jsonl":
+            return
+        try:
+            self.lines.put_nowait((fname, obj))
+        except queue.Full:
+            with self.lock:
+                self.dropped["lines"] = self.dropped.get("lines", 0) + 1
+
+    def racebox_sample(self, data: dict, t: float) -> None:
+        """브리지가 /api/plan 으로 민 위치 표본 그대로(앱 속도 모드와 무관). 브리지는 RaceBox 25 Hz 중 최신 것을
+        --rate(기본 10 Hz)로 민다 — 앱이 받는 원본 주기는 그 10 Hz 다. itow 는 RaceBox GNSS 시각(주 안의 ms)."""
+        rec = {"t": round(t, 3)}
+        for k in ("lat", "lon", "speed", "heading", "h_acc", "num_sv", "itow"):
+            if data.get(k) is not None:
+                rec[k] = data[k]
+        self.line("racebox.jsonl", rec)
+
+    def route_line(self, src: str) -> None:
+        """경로 안내 상태 한 줄. **state.lock 을 쥔 채로** 부른다(advance_route · 집안일 스레드)."""
+        st = self.state
+        r = st.route
+        rec = {"t": round(time.time(), 3), "src": src, "plan_nav": st.plan["nav"]}
+        if r["on"] and r["steps"]:
+            rec.update(on=True, mod=r["next_mod"], nav=nav_from_modifier(r["next_mod"] or ""),
+                       next_dist=r["next_dist"], next_text=r["next_text"], step_i=r["step_i"],
+                       remain_m=r["remain_m"], arrived=r["arrived"], auto_nav=r["auto_nav"],
+                       pos_t=round(st.plan_pos_t, 3) if st.plan_pos_t else None)
+        else:
+            rec.update(on=False, note="경로 없음")
+        self.line("route.jsonl", rec)
+
+    def set_enabled(self, on: bool) -> None:
+        on = bool(on)
+        if not on:
+            self.line("events.jsonl", {"t": round(time.time(), 3), "event": "recording_off", "by": "user"})
+        self.enabled = on
+        if on:
+            self.halted = ""             # 사용자가 다시 켰다 — 디스크를 바로 다시 본다
+            self.line("events.jsonl", {"t": round(time.time(), 3), "event": "recording_on", "by": "user"})
+            self._check_disk()
+        self.due.clear()
+
+    def drain(self, timeout: float = 2.0) -> None:
+        """종료 직전에 — 큐에 남은 그림·줄을 쓰기 스레드가 마저 쓰게 잠깐 기다린다(os._exit 는 안 기다려 준다)."""
+        self.line("events.jsonl", {"t": round(time.time(), 3), "event": "app_quit"})
+        end = time.time() + timeout
+        while time.time() < end and (not self.q.empty() or not self.lines.empty()):
+            time.sleep(0.05)
+        time.sleep(0.25)            # 마지막 한 장의 쓰기·flush 가 끝날 틈
+
+    def status(self) -> dict:
+        with self.lock:
+            mb = self.frame_bytes / 1e6
+            return {"enabled": self.enabled, "halted": self.halted, "error": self.error,
+                    "recording": self.frames_on(), "dir": str(self.dir),
+                    "bytes": self.bytes, "saved": dict(self.saved), "dropped": dict(self.dropped),
+                    "dropped_total": sum(v for k, v in self.dropped.items() if k != "lines"),
+                    "queue": self.q.qsize(), "free_gb": self.free_gb, "jpeg_q": RAW_JPEG_Q, "hz": RAW_HZ,
+                    "mb_per_min": round(mb / (self.active_s / 60), 1) if self.active_s > 5 else None}
+
+    # -- 쓰기 스레드 -------------------------------------------------------------------------
+    def _fh(self, fname: str):
+        fh = self._files.get(fname)
+        if fh is None:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            fh = self._files[fname] = open(self.dir / fname, "a")
+        return fh
+
+    def _flush_lines(self) -> None:
+        touched = set()
+        while True:
+            try:
+                fname, obj = self.lines.get_nowait()
+            except queue.Empty:
+                break
+            s = json.dumps(obj, ensure_ascii=False) + "\n"
+            self._fh(fname).write(s)
+            touched.add(fname)
+            with self.lock:
+                self.bytes += len(s.encode())
+        for f in touched:
+            self._files[f].flush()
+
+    def _writer(self):
+        while True:
+            try:
+                item = self.q.get(timeout=0.2)
+            except queue.Empty:
+                item = None
+            try:
+                if item is not None:
+                    view, frame, t, (stage, dw) = item
+                    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, RAW_JPEG_Q])
+                    if ok:
+                        n = self.seq[view] = self.seq.get(view, 0) + 1
+                        if view not in self._made:
+                            (self.dir / view).mkdir(parents=True, exist_ok=True)
+                            self._made.add(view)
+                        name = f"{view}/{n:06d}.jpg"
+                        data = buf.tobytes()
+                        (self.dir / name).write_bytes(data)
+                        with self.lock:
+                            self.saved[view] = self.saved.get(view, 0) + 1
+                            self.bytes += len(data)
+                            self.frame_bytes += len(data)
+                        h, w = frame.shape[:2]
+                        try:          # self.line 을 안 쓴다 — 방금 끈 뒤에도 이미 쓴 그림의 줄은 남아야 한다
+                            self.lines.put_nowait(("frames.jsonl", {"t": round(t, 4), "cam": view, "file": name, "seq": n,
+                                                                    "w": w, "h": h, "stage": stage, "dewarp": dw}))
+                        except queue.Full:
+                            with self.lock:
+                                self.dropped["lines"] = self.dropped.get("lines", 0) + 1
+                self._flush_lines()
+            except OSError as exc:
+                # 디스크가 찼거나 폴더가 사라졌다 — 프레임 저장을 멈추고 이유를 화면에 남긴다
+                self.halted = f"쓰기 실패로 멈춤: {exc}"[:200]
+                self.error = self.halted
+                print(f"원본 녹화 — {self.halted}", flush=True)
+                time.sleep(1)
+
+    # -- 집안일 스레드 (0.5초) -------------------------------------------------------------------
+    def _check_disk(self) -> None:
+        try:
+            free = shutil.disk_usage(self.state.run_dir).free / 1e9
+        except OSError:
+            return
+        self.free_gb = round(free, 1)
+        if self.enabled and not self.halted and free < RAW_MIN_FREE_GB:
+            self.halted = f"디스크 여유 {free:.1f} GB — {RAW_MIN_FREE_GB:.0f} GB 아래라 자동으로 멈춤"
+            print(f"원본 녹화 — {self.halted}", flush=True)
+            self.line("events.jsonl", {"t": round(time.time(), 3), "event": "frames_halted", "why": self.halted})
+
+    def _house(self):
+        last_disk = last_route = 0.0
+        last_t = time.time()
+        while not self.state.quitting:
+            time.sleep(0.5)
+            st = self.state
+            now = time.time()
+            if self.frames_on() and st.running:
+                with self.lock:
+                    self.active_s += now - last_t
+            last_t = now
+            # 카메라를 바꾸거나 다시 열면 새 Source 가 생긴다 — 누가 어느 뷰인지 매번 다시 붙인다
+            for view, src in [("front", st.source)] + list(st.aux.items()):
+                if src is not None and (src.recorder is not self or src.rec_view != view):
+                    src.rec_view, src.recorder = view, self
+            if now - last_disk >= 2.0:
+                last_disk = now
+                self._check_disk()
+            if not self.enabled:
+                continue
+            with st.lock:
+                link = bool(st.plan_link_t and now - st.plan_link_t < BRIDGE_STALE_S)
+                fix = link and bool(st.plan["gps_fix"])
+                if now - last_route >= 1.0:
+                    last_route = now
+                    self.route_line("tick")
+            # RaceBox 가 붙었는지 — 바뀔 때만 한 줄(처음 한 줄 포함). 안 붙은 주행이면 「no_link」 한 줄이 남는다
+            rb = ("disabled" if not st.args.racebox else "fix" if fix else "link_no_fix" if link else "no_link")
+            if rb != self._rb_state:
+                self._rb_state = rb
+                self.line("racebox.jsonl", {"t": round(now, 3), "event": rb,
+                                            "note": {"disabled": "--no-racebox 로 띄워 브리지를 안 쓴다",
+                                                     "fix": "브리지 연결 · 위성 잡음",
+                                                     "link_no_fix": "브리지는 붙었는데 위성을 못 잡음",
+                                                     "no_link": "RaceBox 브리지 소식 없음(10초 넘게)"}[rb]})
+                print(f"원본 녹화 — RaceBox 상태: {rb}", flush=True)
+
+
 # ----------------------------------------------------------------------------- 상태
 class State:
     def __init__(self, args, source: Source):
@@ -892,6 +1155,8 @@ class State:
         # GPU 순번 — 답변(mlx-vlm)과 탑뷰(PyTorch)가 같은 GPU 를 동시에 쓰면 둘 다 느려진다(탑뷰 지연 6~7초).
         # alternate 면 한 번에 하나만: 각자 혼자일 때 시간으로 끝나고, 프레임은 순번을 얻은 뒤 잡아 지연에 대기가 안 섞인다.
         self.gpu = TurnLock() if args.gpu_share == "alternate" else nullcontext()
+        # 원본 녹화 — 맨 끝에 만든다(집안일 스레드가 위의 source·aux·route·plan 을 읽는다)
+        self.raw = RawRecorder(self)
 
     def _rig_src_fov(self) -> float:
         """리그가 보는 원본의 수평 화각. 어안 펴기를 켜 뒀으면 **펴기 전** 원본 화각이다."""
@@ -945,6 +1210,7 @@ class State:
                              gps_link_age=round(time.time() - self.plan_link_t, 1) if self.plan_link_t else None,
                              bridge_launch_age=round(time.time() - self.bridge_launch_t, 1) if self.bridge_launch_t else None,
                              racebox_enabled=bool(self.args.racebox), racebox_app=BRIDGE_APP.is_dir()),
+                "raw": self.raw.status(),
                 "aux": {v: ({"spec": src.spec, "name": src.name, "fps": round(src.fps_measured, 1),
                              "frame_id": src.frame_id, "error": src.error, "frozen": src.frozen_s()}
                             if src else None) for v, src in self.aux.items()},
@@ -2017,6 +2283,7 @@ def shutdown(state: State):
             except subprocess.TimeoutExpired:
                 proc.kill()
     stop_bridge(state, "앱 종료")
+    state.raw.drain()
     time.sleep(0.5)
     print("DTO Driver 종료 — 카메라·모델·작업자·RaceBox 브리지를 내렸다", flush=True)
     os._exit(0)
@@ -2140,6 +2407,16 @@ def make_handler(state: State, server_ref: dict):
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
+            # 조작 요청은 이 앱 화면에서 온 것만 받는다. 브라우저는 다른 사이트 페이지가 보내는 POST 에 Origin 을
+            # 붙이므로, Origin 이 있는데 이 맥 주소가 아니면 거절한다(다른 웹페이지가 녹화를 몰래 끄는 것 방지).
+            # Origin 없는 요청(RaceBox 브리지 · curl 같은 이 맥의 프로그램)은 그대로 받는다.
+            local = ("127.0.0.1", "localhost", "[::1]")
+            origin = self.headers.get("Origin")
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            if (origin and origin != "null" and urllib.parse.urlsplit(origin).hostname not in ("127.0.0.1", "localhost", "::1")) \
+                    or origin == "null" or (host and host not in local):
+                self.send_error(403, "cross-origin request refused")
+                return
             length = int(self.headers.get("Content-Length", 0))
             data = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/api/quit":
@@ -2241,6 +2518,12 @@ def make_handler(state: State, server_ref: dict):
                     advance_route(state, src[0], src[1])
                     out = {k: v for k, v in state.route.items() if k != "steps"}
                 return self._json({"ok": True, "route": out})
+            if self.path == "/api/raw":
+                # 원본 녹화 켬/끔 (설정 띠). 켜면 디스크 부족으로 멈췄던 것도 다시 시도한다
+                if "enabled" in data:
+                    state.raw.set_enabled(bool(data["enabled"]))
+                    print(f"원본 녹화 {'켬' if state.raw.enabled else '끔'} (화면)", flush=True)
+                return self._json({"ok": True, "raw": state.raw.status()})
             if self.path == "/api/racebox":
                 # 화면의 「브리지 켜기」. 떠 있던 것(멈춘 것 포함)을 내리고 앱 번들로 새로 연다 — start_bridge.
                 if not state.args.racebox:
@@ -2297,6 +2580,7 @@ def make_handler(state: State, server_ref: dict):
                                 state.plan[key] = float(data[key])
                         state.plan["num_sv"] = int(data.get("num_sv", 0))
                         state.plan_pos_t = time.time()
+                        state.raw.racebox_sample(data, state.plan_pos_t)   # 원본 녹화: 받은 표본 전부(track.jsonl 은 5 m 마다 그대로)
                         spd = data.get("speed")
                         state.ego_track.append((state.plan_pos_t, state.plan["lat"], state.plan["lon"],
                                                 float(data["heading"]) if data.get("heading") is not None else None,
@@ -2545,6 +2829,7 @@ def main():
         if proc is not None and proc.poll() is None:
             proc.terminate()
         stop_bridge(state, "앱 종료 (Ctrl+C)")
+        state.raw.drain()
         os._exit(0)   # Ctrl+C 도 같은 이유로 정리를 건너뛴다 (데몬 스레드 + 인터프리터 정리 = 크래시 리포트)
 
 
