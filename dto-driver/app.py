@@ -77,6 +77,64 @@ def check_model_dir(p: str) -> str:
     return ""
 
 
+def weights_missing(folder: Path) -> bool:
+    """가중치 조각이 하나라도 빠졌나. 받다 만 폴더(목록만 있음)와 끊어진 링크(캐시 본체를 지움)도 「없음」으로 본다."""
+    index = folder / "model.safetensors.index.json"
+    try:
+        names = (set(json.loads(index.read_text())["weight_map"].values()) if index.exists()
+                 else {p.name for p in folder.glob("*.safetensors")})
+    except (OSError, ValueError, KeyError):
+        return True
+    return not names or any(not (folder / n).exists() for n in names)
+
+
+def hf_local_dir(repo: str) -> Path | None:
+    """허깅페이스 저장소를 **이미 받아 둔** 폴더. 없으면 None — 여기서 내려받지 않는다. 폴더 경로를 줘도 된다."""
+    path = Path(repo).expanduser()
+    if path.is_dir():
+        return path
+    try:
+        from huggingface_hub import snapshot_download
+        return Path(snapshot_download(repo, local_files_only=True))
+    except Exception:  # noqa: BLE001 — 캐시에 없거나, 없는 폴더 경로다
+        return None
+
+
+def alpamayo_missing(engine: str, args) -> list[str]:
+    """고른 Alpamayo 를 띄우는 데 없는 파일들. 다 있으면 빈 목록 — 작업자를 띄우기 **전에** 본다.
+
+    왜: 작업자의 from_pretrained 는 모델이 없으면 22GB 를 말없이 내려받는다. 화면에는 「올리는 중」만 떠서
+    사용자는 받는 줄도 모른다(12/24 실제로 그랬다).
+    """
+    need = []
+
+    def folder(path: str, what: str):
+        full = Path(path).expanduser()
+        if not (full / "config.json").exists() or weights_missing(full):
+            need.append(f"{what}: {full}")
+
+    if engine == "alpamayo2":
+        folder(args.alpamayo2_vlm, "MLX 변환본 폴더")
+        if not Path(args.alpamayo2_expert).expanduser().is_file():
+            need.append(f"expert 가중치 파일: {Path(args.alpamayo2_expert).expanduser()}")
+        found = hf_local_dir("nvidia/Alpamayo2-Super")
+        if found is None or not (found / "config.json").exists():
+            need.append("설정 파일 — 받는 명령: hf download nvidia/Alpamayo2-Super config.json")
+        return need
+    model = args.alpamayo_model
+    found = hf_local_dir(model)
+    if found is None or not (found / "config.json").exists() or weights_missing(found):
+        need.append("원본 모델(약 22GB) — 받는 명령: hf download " + model if model == "nvidia/Alpamayo-1.5-10B"
+                    else f"원본 모델: {model}")
+    if args.alpamayo_mlx_vlm:
+        folder(args.alpamayo_mlx_vlm, "MLX 변환본 폴더")
+    if model == "nvidia/Alpamayo-1.5-10B":        # 이 체크포인트가 이름으로 부르는 설정·토크나이저 (수 MB)
+        for repo in (args.alpamayo_vlm_config or "nvidia/Cosmos-Reason2-8B", "Qwen/Qwen3-VL-2B-Instruct"):
+            if hf_local_dir(repo) is None:
+                need.append(f"설정 파일 — 받는 명령: hf download {repo} --exclude '*.safetensors'")
+    return need
+
+
 def save_settings(**kv) -> None:
     d = load_settings()
     d.update(kv)
@@ -1110,7 +1168,8 @@ class State:
                      # 어느 모델이 궤적을 그리나. qwen = 앱 기본(플래너 1.04B, 탑뷰 작업자에 얹혀 있다),
                      # alpamayo = NVIDIA Alpamayo 1.5 (10B, 별도 프로세스 24GB — 고를 때만 뜬다).
                      # 탑뷰·점유·지도는 어느 쪽을 고르든 Qwen-Drive 가 만든다.
-                     "engine": args.planner_engine, "engine_status": "off",
+                     # engine_need = 고른 엔진에 없는 모델 파일들. 있으면 engine_status 는 "missing" 이고 화면에 띠로 뜬다
+                     "engine": args.planner_engine, "engine_status": "off", "engine_need": [],
                      # 자차 이력을 어디서 만들었나: racebox(지난 1.5초 실측) | straight(등속 직진 가정). note 는 화면 한 줄
                      "hist_src": "straight", "hist_note": "",
                      # 실제 위치 — RaceBox 브리지가 넣는다. 맥북에는 GNSS 칩이 없어 이 경로 말고는 채울 길이 없다.
@@ -1731,9 +1790,17 @@ def alpamayo_loop(state: State, port: int):
                         state.plan["engine_status"] = f"error: {venv_python} 가 없다 (~/Projects/alpamayo-mac 설치 필요)"
                     time.sleep(2)
                     continue
-                free_bev_port(port, worker_name)            # 고아가 잡고 있으면 걷어낸다 — bev 와 같은 이유다
+                # 모델이 없으면 띄우지 않는다 — 띄우면 작업자가 말없이 내려받는다. 파일이 채워지면 다음 바퀴에 저절로 뜬다
+                need = alpamayo_missing(want_engine, state.args)
                 with state.lock:
-                    state.plan["engine_status"] = "loading"
+                    if state.plan["engine"] != want_engine:   # 보는 사이에 엔진을 바꿨다 — 옛 엔진 얘기를 쓰지 않는다
+                        continue
+                    state.plan["engine_need"] = need
+                    state.plan["engine_status"] = "missing" if need else "loading"
+                if need:
+                    time.sleep(1)
+                    continue
+                free_bev_port(port, worker_name)            # 고아가 잡고 있으면 걷어낸다 — bev 와 같은 이유다
                 if want_engine == "alpamayo2":
                     cmd = [str(venv_python), str(worker), "--port", str(port),
                            "--vlm", state.args.alpamayo2_vlm, "--expert", state.args.alpamayo2_expert]
@@ -1748,6 +1815,9 @@ def alpamayo_loop(state: State, port: int):
                 env["PYTHONPATH"] = ":".join(filter(None, [
                     str(Path.home() / "Projects/alpamayo-mac/src"),
                     str(Path.home() / "Projects/alpamayo2-mac/src"), env.get("PYTHONPATH")]))
+                # 위 검사가 놓친 것이 있어도 작업자가 스스로 내려받지는 못하게 한다(다 받아 둔 모델의 새 판을
+                # 받아 오는 것도 막힌다). 받게 하려면 앱을 HF_HUB_OFFLINE=0 으로 띄운다.
+                env.setdefault("HF_HUB_OFFLINE", "1")
                 proc = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.PIPE, text=True, env=env)
                 state.alpamayo_proc, started, running_engine = proc, time.time(), want_engine
@@ -2555,7 +2625,7 @@ def make_handler(state: State, server_ref: dict):
                         # 계획 루프가 아직 없는 새 작업자에게 바로 요청을 보내고, 화면에 1분 내내
                         # 「Connection refused」 가 뜬다 (2026-09-19, 1.5 → 2 Super 전환에서 실측).
                         # alpamayo_loop 이 새 작업자의 /health 를 보고 다시 ready 로 올린다.
-                        state.plan.update(status="waiting", reasoning="", error="", engine_status="off")
+                        state.plan.update(status="waiting", reasoning="", error="", engine_status="off", engine_need=[])
                     if data.get("speed_src") in ("manual", "gps", "video"):
                         if data["speed_src"] != state.plan["speed_src"]:
                             save_settings(speed_src=data["speed_src"])

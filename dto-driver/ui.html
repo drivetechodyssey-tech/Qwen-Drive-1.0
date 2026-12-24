@@ -187,6 +187,11 @@
   <span class="err" id="neederr"></span>
   <span class="where" id="needwhere"></span>
 </div>
+<div id="needengine" class="needmodel hidden">
+  <b id="needenginename"></b>
+  <span>저절로 내려받지 않습니다. 아래 파일이 다 있으면 바로 올라갑니다. 위의 「Qwen-Drive」를 누르면 기본 플래너로 돌아갑니다.</span>
+  <span class="where" id="needenginewhat"></span>
+</div>
 
 <main>
   <!-- 왼쪽: 카메라 한 장(작업자가 3D 상자와 5초 경로 리본을 얹은 것) + 판단 + 답 + 최근 답 -->
@@ -604,6 +609,8 @@ async function fetchTraj(id) {
   } catch (e) { trajWant = -1; }
 }
 const ENGINE_NAME = {qwen: 'Qwen-Drive', alpamayo: 'Alpamayo 1.5', alpamayo2: 'Alpamayo 2 Super'};
+// 고른 Alpamayo 의 모델 파일이 이 맥에 없다 — 앱은 내려받지 않고 기다린다(app.py alpamayo_missing)
+const engineMissing = p => !!p && p.engine !== 'qwen' && p.engine_status === 'missing';
 // 폴링(0.5초)마다 다시 그린다 — 자차 이력은 RaceBox 주기로 움직이는데 계획은 2초에 한 번이다
 function renderTrajView(p) {
   if (!trajOnly) return;
@@ -631,6 +638,7 @@ function updateEmpty(b) {
     const msg = !p || !p.enabled ? '「계획 켜기」를 누르면 궤적이 그려집니다'
       : qwenNoWorker ? 'Qwen-Drive 플래너는 탑뷰 작업자 안에 있습니다 — 인식 없이 궤적만 보려면 플래너를 Alpamayo 로 바꾸세요'
       : (trajData && (trajData.trajectories || []).length) ? ''
+      : engineMissing(p) ? `${ENGINE_NAME[p.engine]} 모델이 없습니다 — 위 안내를 보세요`
       : p.status === 'error' ? '계획 오류' : '첫 계획을 기다리는 중…';
     $('bevempty').style.display = msg ? 'flex' : 'none';
     $('bevempty').textContent = msg;
@@ -848,8 +856,13 @@ function renderPlan(p) {
   renderTrajView(p);          // 인식이 꺼져 있으면 탑뷰 칸을 여기서 그린다 (켜져 있으면 아무것도 안 한다)
   $('plantoggle').textContent = p.enabled ? '계획 끄기' : '계획 켜기'; $('plantoggle').dataset.enabled = p.enabled ? '1' : '0';
   $('plantoggle').className = p.enabled ? 'mini' : 'mini primary';
-  const st = PLAN_STATUS[p.status] || p.status;
-  setChip('plandot', !running ? 'off' : p.status === 'error' ? 'bad' : p.enabled && p.status === 'ready' ? 'ok' : p.enabled ? '' : 'off', 'planstat',
+  const st = engineMissing(p) && p.enabled ? '모델 없음' : PLAN_STATUS[p.status] || p.status;
+  $('needengine').classList.toggle('hidden', !engineMissing(p));
+  if (engineMissing(p)) {
+    $('needenginename').textContent = `${ENGINE_NAME[p.engine]} 모델이 없습니다`;
+    $('needenginewhat').textContent = '없는 것: ' + (p.engine_need || []).join('\n             ');
+  }
+  setChip('plandot', !running ? 'off' : p.status === 'error' || (engineMissing(p) && p.enabled) ? 'bad' : p.enabled && p.status === 'ready' ? 'ok' : p.enabled ? '' : 'off', 'planstat',
           st + (p.id > 0 && p.enabled ? ` · ${p.latency}초` : ''));
   for (const b of $('navseg').querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === 'auto' ? routeAuto : +b.dataset.v === p.nav);
   setSeg('speedseg', p.speed_src);
@@ -858,7 +871,7 @@ function renderPlan(p) {
   setVal('planengine', p.engine || 'qwen');
   // 상태는 Alpamayo 일 때만 뜻이 있다 — 기본 플래너는 탑뷰 작업자에 얹혀 있어 따로 올릴 게 없다.
   $('planenginest').textContent = (p.engine === 'alpamayo' || p.engine === 'alpamayo2')
-    ? ({loading: '올리는 중…', ready: '', off: '내려감'}[p.engine_status] ?? p.engine_status ?? '') : '';
+    ? ({loading: '올리는 중…', ready: '', off: '내려감', missing: '모델 없음'}[p.engine_status] ?? p.engine_status ?? '') : '';
   $('hudspeed').textContent = (p.speed * 3.6).toFixed(0);
   $('hudsrc').textContent = speedSrcText(p);
   renderRacebox(p);
